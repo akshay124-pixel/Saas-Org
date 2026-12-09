@@ -28,7 +28,7 @@ import {
   resumeMission,
   retryTask,
 } from "@hq/orchestration";
-import { HqError, QaTestFile, jsonSchemaFor, type OutputSchemaKey } from "@hq/shared";
+import { HqError, QaTestFile, friendlyExecutionError, jsonSchemaFor, type OutputSchemaKey } from "@hq/shared";
 import type { AppDeps } from "../app";
 import { requireOrg } from "../auth";
 import { IdParam, parse } from "../util";
@@ -390,7 +390,7 @@ export async function registerMissionRoutes(app: FastifyInstance, { ctx, config 
         return { ...m, proposal: out?.intent === "create_mission" ? { title: out.missionTitle, objective: out.missionObjective } : null };
       }),
       pending: pending.length > 0,
-      lastError: failed[0]?.error ?? null,
+      lastError: failed[0]?.error ? { code: failed[0].error.code, message: friendlyExecutionError(failed[0].error.code) } : null,
     };
   });
 

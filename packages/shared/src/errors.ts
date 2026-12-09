@@ -52,3 +52,25 @@ export class HqError extends Error {
 }
 
 export const isHqError = (e: unknown): e is HqError => e instanceof HqError;
+
+/** Founder-facing text for a failed agent execution. Raw provider detail stays in server logs and execution records. */
+export function friendlyExecutionError(code: string | undefined): string {
+  switch (code) {
+    case "PROVIDER_LIMITED":
+      return "The AI provider's usage limit was reached. Please try again later.";
+    case "PROVIDER_UNAUTHENTICATED":
+      return "The AI provider needs to be re-authenticated. Check Settings → Providers.";
+    case "PROVIDER_UNAVAILABLE":
+      return "No AI provider is available right now. Check Settings → Providers.";
+    case "TIMEOUT":
+      return "The assistant took too long to respond. Please try again.";
+    case "CANCELLED":
+      return "The request was cancelled.";
+    case "INVALID_OUTPUT":
+      return "The assistant returned a response in an unexpected format. Please try again.";
+    case "INVALID_REQUEST":
+      return "The AI provider rejected the request because of a configuration problem. Details were logged for the administrator.";
+    default:
+      return "The assistant could not complete your request. Please try again.";
+  }
+}

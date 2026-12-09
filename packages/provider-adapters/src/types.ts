@@ -52,6 +52,8 @@ export interface NormalizedError {
     | "PROVIDER_UNAUTHENTICATED"
     | "PROVIDER_LIMITED"
     | "INVALID_OUTPUT"
+    /** The provider rejected the request itself (e.g. output schema); retrying the same request cannot succeed. */
+    | "INVALID_REQUEST"
     | "TIMEOUT"
     | "CANCELLED"
     | "EXECUTION_ERROR";

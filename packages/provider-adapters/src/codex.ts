@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runProcess, which } from "./process";
+import { normalizeStrictOutput, strictSchemaIssues, toStrictJsonSchema } from "./strict-schema";
 import type { ExecutionResult, NormalizedError, ProviderAdapter, ProviderSettingsInput } from "./types";
 
 /**
@@ -69,9 +70,16 @@ export const codexAdapter: ProviderAdapter = {
   async execute(req, settings): Promise<ExecutionResult> {
     const launch = resolveCodex(settings);
     if (!launch) return { ok: false, error: { code: "PROVIDER_UNAVAILABLE", message: "codex CLI not found", retryable: false } };
+    // Codex sends --output-schema with strict: true; convert our canonical schema to strict form.
+    const strictSchema = toStrictJsonSchema(req.jsonSchema);
+    const issues = strictSchemaIssues(strictSchema);
+    if (issues.length) {
+      req.onEvent({ type: "log", level: "error", message: `Output schema is not strict-compatible: ${issues.slice(0, 10).join("; ")}` });
+      return { ok: false, error: { code: "INVALID_REQUEST", message: `Output schema is not strict-compatible: ${issues.slice(0, 5).join("; ")}`, retryable: false } };
+    }
     const tmp = await mkdtemp(path.join(os.tmpdir(), "hq-codex-"));
     const schemaFile = path.join(tmp, "schema.json");
-    await writeFile(schemaFile, JSON.stringify(req.jsonSchema), "utf8");
+    await writeFile(schemaFile, JSON.stringify(strictSchema), "utf8");
     const sandbox = req.tools.workspaceWrite ? "workspace-write" : "read-only";
     const args = [
       ...launch.prefix,
@@ -139,10 +147,10 @@ export const codexAdapter: ProviderAdapter = {
       const usage = { inputTokens, outputTokens, costKind: "subscription" as const, durationMs: res.durationMs, toolCalls };
       if (res.cancelled) return { ok: false, error: { code: "CANCELLED", message: "Execution cancelled", retryable: false }, usage };
       if (res.timedOut) return { ok: false, error: { code: "TIMEOUT", message: `Timed out after ${req.timeoutSec}s`, retryable: true }, usage };
-      const err = classify(failure ?? (res.exitCode !== 0 ? res.stderr : ""), res.exitCode);
+      const err = classifyCodexError(failure ?? (res.exitCode !== 0 ? res.stderr : ""), res.exitCode);
       if (err) return { ok: false, error: err, rawText: lastMessage, usage, externalSessionId: threadId };
       try {
-        return { ok: true, output: JSON.parse(lastMessage), rawText: lastMessage, usage, externalSessionId: threadId };
+        return { ok: true, output: normalizeStrictOutput(req.jsonSchema, JSON.parse(lastMessage)), rawText: lastMessage, usage, externalSessionId: threadId };
       } catch {
         return { ok: false, error: { code: "INVALID_OUTPUT", message: "Codex final message was not valid JSON", retryable: true }, rawText: lastMessage, usage };
       }
@@ -152,9 +160,12 @@ export const codexAdapter: ProviderAdapter = {
   },
 };
 
-function classify(text: string, exitCode: number | null): NormalizedError | null {
+export function classifyCodexError(text: string, exitCode: number | null): NormalizedError | null {
   if (!text && exitCode === 0) return null;
   const lower = text.toLowerCase();
+  // 400-class request rejections (bad schema/params) fail identically on every retry.
+  if (/invalid_json_schema|invalid schema for response_format|invalid_request_error|unsupported_parameter/.test(lower))
+    return { code: "INVALID_REQUEST", message: text.slice(0, 1000), retryable: false };
   if (/usage limit|rate limit|429|quota/.test(lower)) return { code: "PROVIDER_LIMITED", message: "Codex usage limit reached", retryable: true };
   if (/not logged in|unauthorized|401|login/.test(lower)) return { code: "PROVIDER_UNAUTHENTICATED", message: "Codex is not authenticated", retryable: false };
   if (!text) return { code: "EXECUTION_ERROR", message: `codex exited with code ${exitCode}`, retryable: true };

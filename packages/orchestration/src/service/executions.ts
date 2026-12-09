@@ -152,6 +152,7 @@ export async function runExecution(ctx: HqContext, executionId: string, workerId
   if (result.usage) await recordUsage(ctx, exec, result.usage);
   if (!result.ok) {
     record("error", { code: result.error.code, message: result.error.message });
+    ctx.log.error({ executionId: exec.id, purpose: exec.purpose, provider: exec.providerKey, code: result.error.code, retryable: result.error.retryable, detail: redact(result.error.message) }, "provider execution failed");
     await pending;
     await finishFailure(ctx, exec, result.error, result.rawText);
     return;
@@ -568,6 +569,9 @@ async function applyAssistant(ctx: HqContext, tx: DbOrTx, exec: Execution, outpu
 /* Failure                                                             */
 /* ------------------------------------------------------------------ */
 
+/** Matches the planning/review attempt limit in missions.ts. */
+const MAX_MISSION_STEP_ATTEMPTS = 3;
+
 export async function finishFailure(ctx: HqContext, exec: Execution, err: NormalizedError, rawText?: string) {
   const status = err.code === "CANCELLED" ? "cancelled" : err.code === "TIMEOUT" ? "timed_out" : "failed";
   let deadLetter: Record<string, unknown> | null = null;
@@ -624,7 +628,9 @@ export async function finishFailure(ctx: HqContext, exec: Execution, err: Normal
       if (m && err.code !== "CANCELLED" && !providerIssue) {
         const plan = (m.plan ?? {}) as Record<string, unknown>;
         const key = exec.purpose === "planning" ? "planningAttempts" : "reviewAttempts";
-        await tx.update(missions).set({ plan: { ...plan, [key]: Number(plan[key] ?? 0) + 1 } }).where(eq(missions.id, m.id));
+        // Non-retryable failures (e.g. the provider rejected the request) exhaust the attempt budget immediately.
+        const attempts = err.retryable ? Number(plan[key] ?? 0) + 1 : MAX_MISSION_STEP_ATTEMPTS;
+        await tx.update(missions).set({ plan: { ...plan, [key]: attempts } }).where(eq(missions.id, m.id));
       }
     }
   });
