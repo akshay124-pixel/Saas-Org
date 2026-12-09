@@ -1,0 +1,110 @@
+# Start Now HQ — local infrastructure and self-hosted production stack.
+# Local development: `pnpm infra:up` starts only postgres + redis.
+# Production: `docker compose --profile app up -d --build` (see docs/runbooks/deployment.md).
+name: start-now-hq
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hq}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hq_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-start_now_hq}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hq} -d ${POSTGRES_DB:-start_now_hq}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    profiles: ["app"]
+    build: { context: ., dockerfile: infrastructure/docker/node-app.Dockerfile, args: { APP: api } }
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-hq}:${POSTGRES_PASSWORD:-hq_dev_password}@postgres:5432/${POSTGRES_DB:-start_now_hq}
+      REDIS_URL: redis://redis:6379
+      API_HOST: 0.0.0.0
+      HQ_WORKSPACES_DIR: /var/hq/workspaces
+    volumes:
+      - workspaces:/var/hq/workspaces
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    profiles: ["app"]
+    build: { context: ., dockerfile: infrastructure/docker/node-app.Dockerfile, args: { APP: worker } }
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-hq}:${POSTGRES_PASSWORD:-hq_dev_password}@postgres:5432/${POSTGRES_DB:-start_now_hq}
+      REDIS_URL: redis://redis:6379
+      HQ_WORKSPACES_DIR: /var/hq/workspaces
+    volumes:
+      - workspaces:/var/hq/workspaces
+      - cli-home:/home/node   # Claude Code / Codex CLI logins (subscription auth) persist here
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  scheduler:
+    profiles: ["app"]
+    build: { context: ., dockerfile: infrastructure/docker/node-app.Dockerfile, args: { APP: scheduler } }
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-hq}:${POSTGRES_PASSWORD:-hq_dev_password}@postgres:5432/${POSTGRES_DB:-start_now_hq}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  web:
+    profiles: ["app"]
+    build: { context: ., dockerfile: infrastructure/docker/web.Dockerfile, args: { API_INTERNAL_URL: "http://api:4000" } }
+    restart: unless-stopped
+    environment:
+      API_INTERNAL_URL: http://api:4000
+    depends_on: [api]
+
+  nginx:
+    profiles: ["app"]
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./var/certs:/etc/nginx/certs:ro
+      - ./var/certbot:/var/www/certbot:ro
+    depends_on: [web, api]
+
+volumes:
+  pgdata:
+  redisdata:
+  workspaces:
+  cli-home:

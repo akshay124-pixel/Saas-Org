@@ -1,0 +1,17 @@
+﻿services:
+  api:
+    ports:
+      - "127.0.0.1:${HQ_API_HOST_PORT:-4100}:4000"
+    environment:
+      NODE_ENV: production
+      COOKIE_SECURE: "true"
+    volumes:
+      - ./var/workspaces:/var/hq/workspaces
+  worker:
+    environment:
+      NODE_ENV: production
+    volumes:
+      - ./var/workspaces:/var/hq/workspaces
+  scheduler:
+    environment:
+      NODE_ENV: production

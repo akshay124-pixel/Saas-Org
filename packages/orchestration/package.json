@@ -1,0 +1,23 @@
+{
+  "name": "@hq/orchestration",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hq/agent-runtime": "workspace:*",
+    "@hq/database": "workspace:*",
+    "@hq/knowledge": "workspace:*",
+    "@hq/policy-engine": "workspace:*",
+    "@hq/provider-adapters": "workspace:*",
+    "@hq/shared": "workspace:*",
+    "bullmq": "^5.58.0",
+    "drizzle-orm": "^0.45.0",
+    "ioredis": "^5.7.0",
+    "zod": "^4.1.0"
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "start-now-hq",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Start Now HQ - autonomous multi-agent AI organization operating system",
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "pnpm -r --parallel --filter \"./apps/*\" dev",
+    "dev:api": "pnpm --filter @hq/api dev",
+    "dev:web": "pnpm --filter @hq/web dev",
+    "dev:worker": "pnpm --filter @hq/worker dev",
+    "dev:scheduler": "pnpm --filter @hq/scheduler dev",
+    "infra:up": "docker compose up -d postgres redis",
+    "infra:down": "docker compose down",
+    "db:generate": "pnpm --filter @hq/database generate",
+    "db:migrate": "pnpm --filter @hq/database migrate",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "eslint apps packages scripts tests",
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "build": "pnpm -r build",
+    "qa:worker": "tsx --env-file=.env scripts/qa-worker.ts",
+    "qa:mission": "tsx --env-file=.env scripts/qa-mission.ts",
+    "verify:provider": "tsx scripts/verify-provider.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@hq/agent-runtime": "workspace:*",
+    "@hq/api": "workspace:*",
+    "@hq/database": "workspace:*",
+    "@hq/integrations": "workspace:*",
+    "@hq/knowledge": "workspace:*",
+    "@hq/orchestration": "workspace:*",
+    "@hq/policy-engine": "workspace:*",
+    "@hq/provider-adapters": "workspace:*",
+    "@hq/shared": "workspace:*",
+    "@types/node": "^24.0.0",
+    "drizzle-orm": "^0.45.0",
+    "eslint": "^10.16.0",
+    "postgres": "^3.4.7",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^3.2.0"
+  }
+}

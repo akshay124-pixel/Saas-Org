@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+}
+
+:root {
+  --bg: #f6f6f4;
+  --panel: #ffffff;
+  --raised: #fbfbfa;
+  --line: #e6e5e1;
+  --fg: #1b1b1a;
+  --muted: #62615c;
+  --faint: #9a9892;
+  --accent: #3b4fd8;
+  --accent-fg: #ffffff;
+  --accent-soft: #eceffd;
+  color-scheme: light;
+}
+
+.dark {
+  --bg: #0e0f11;
+  --panel: #16171a;
+  --raised: #1b1c20;
+  --line: #2a2b30;
+  --fg: #ececea;
+  --muted: #a3a29d;
+  --faint: #6d6c68;
+  --accent: #7c8cff;
+  --accent-fg: #0e0f11;
+  --accent-soft: #1e2240;
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  border-color: var(--line);
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+.prose-hq p {
+  margin: 0.4rem 0;
+}
+.prose-hq ul {
+  list-style: disc;
+  padding-left: 1.2rem;
+}
+
+/* React Flow theme alignment */
+.react-flow__attribution {
+  display: none;
+}
+.react-flow__controls button {
+  background: var(--panel);
+  border-color: var(--line);
+  color: var(--fg);
+}

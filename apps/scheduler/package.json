@@ -1,0 +1,22 @@
+{
+  "name": "@hq/scheduler",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --env-file=../../.env src/main.ts",
+    "start": "tsx src/main.ts",
+    "build": "tsup src/main.ts --format esm --target node22 --clean --no-splitting",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hq/database": "workspace:*",
+    "@hq/orchestration": "workspace:*",
+    "@hq/shared": "workspace:*",
+    "bullmq": "^5.58.0",
+    "drizzle-orm": "^0.45.0"
+  },
+  "devDependencies": {
+    "tsup": "^8.5.0"
+  }
+}

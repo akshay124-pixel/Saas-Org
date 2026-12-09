@@ -1,0 +1,159 @@
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { runProcess, which } from "./process";
+import type { ExecutionResult, NormalizedError, ProviderAdapter, ProviderSettingsInput } from "./types";
+
+/**
+ * Resolve how to launch codex without a shell. On Windows npm installs a .cmd/.ps1 shim;
+ * we launch the package's JS entry with the current node binary instead.
+ */
+export function resolveCodex(settings: ProviderSettingsInput): { command: string; prefix: string[] } | null {
+  const explicit = settings.binaryPath || process.env.CODEX_BIN;
+  const found = explicit || which("codex");
+  if (!found) return null;
+  if (process.platform === "win32" && /\.(cmd|ps1|bat)$/i.test(found)) {
+    const js = path.join(path.dirname(found), "node_modules", "@openai", "codex", "bin", "codex.js");
+    if (existsSync(js)) return { command: process.execPath, prefix: [js] };
+    return null;
+  }
+  if (found.endsWith(".js")) return { command: process.execPath, prefix: [found] };
+  return { command: found, prefix: [] };
+}
+
+function childEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  const keep = ["PATH", "Path", "PATHEXT", "SYSTEMROOT", "SystemRoot", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "LANG", "ComSpec", "CODEX_HOME"];
+  for (const k of keep) if (process.env[k] !== undefined) env[k] = process.env[k];
+  return env;
+}
+
+export const codexAdapter: ProviderAdapter = {
+  key: "codex",
+  label: "Codex CLI",
+  mode: "subscription",
+  description:
+    "Runs the official OpenAI Codex CLI (`codex exec`) non-interactively using its existing login (ChatGPT plan or API key). Sandboxed read-only or workspace-write.",
+  capabilities: {
+    structuredOutput: true,
+    workspaceRead: true,
+    workspaceWrite: true,
+    webAccess: false,
+    streaming: true,
+    cancellation: true,
+    usageReporting: "tokens",
+    limitReporting: false,
+  },
+
+  async healthCheck(settings) {
+    const launch = resolveCodex(settings);
+    if (!launch) return { status: "unavailable", detail: { reason: "codex CLI not found (npm i -g @openai/codex)" } };
+    const ctrl = new AbortController();
+    const res = await runProcess({ command: launch.command, args: [...launch.prefix, "login", "status"], timeoutMs: 20_000, signal: ctrl.signal, env: childEnv() });
+    const out = `${res.stdout}\n${res.stderr}`;
+    if (/not logged in/i.test(out)) return { status: "unauthenticated", detail: { reason: "Run `codex login`" } };
+    const chatgpt = /chatgpt/i.test(out);
+    const apiKey = /api key/i.test(out);
+    if (!chatgpt && !apiKey) return { status: "unavailable", detail: { reason: "Unrecognized login status", output: out.slice(0, 300) } };
+    const version = await runProcess({ command: launch.command, args: [...launch.prefix, "--version"], timeoutMs: 15_000, signal: ctrl.signal, env: childEnv() });
+    return {
+      status: "healthy",
+      detail: { authMethod: chatgpt ? "chatgpt" : "api_key", effectiveMode: chatgpt ? "subscription" : "api", version: version.stdout.trim() },
+    };
+  },
+
+  async execute(req, settings): Promise<ExecutionResult> {
+    const launch = resolveCodex(settings);
+    if (!launch) return { ok: false, error: { code: "PROVIDER_UNAVAILABLE", message: "codex CLI not found", retryable: false } };
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "hq-codex-"));
+    const schemaFile = path.join(tmp, "schema.json");
+    await writeFile(schemaFile, JSON.stringify(req.jsonSchema), "utf8");
+    const sandbox = req.tools.workspaceWrite ? "workspace-write" : "read-only";
+    const args = [
+      ...launch.prefix,
+      "exec",
+      "--json",
+      "--ephemeral",
+      "--ignore-user-config", // isolation: no user MCP servers or profiles
+      "--skip-git-repo-check",
+      "-c",
+      'approval_policy="never"',
+      "-s",
+      sandbox,
+      "--output-schema",
+      schemaFile,
+      "-C",
+      req.cwd ?? tmp,
+    ];
+    if (req.model) args.push("-m", req.model);
+    args.push("-");
+
+    let lastMessage = "";
+    let inputTokens: number | undefined;
+    let outputTokens: number | undefined;
+    let threadId: string | undefined;
+    let failure: string | undefined;
+    let toolCalls = 0;
+    try {
+      const res = await runProcess({
+        command: launch.command,
+        args,
+        cwd: req.cwd ?? tmp,
+        // Codex has no separate system prompt flag; prepend ours.
+        stdin: `${req.systemPrompt}\n\n---\n\n${req.prompt}`,
+        env: childEnv(),
+        timeoutMs: req.timeoutSec * 1000,
+        signal: req.signal,
+        onStdoutLine: (line) => {
+          let ev: Record<string, any>;
+          try {
+            ev = JSON.parse(line);
+          } catch {
+            return;
+          }
+          if (ev.type === "thread.started") {
+            threadId = ev.thread_id;
+            req.onEvent({ type: "status", message: "Codex session started" });
+          } else if (ev.type === "item.completed" || ev.type === "item.started") {
+            const item = ev.item ?? {};
+            if (ev.type === "item.completed" && item.type === "agent_message") lastMessage = item.text ?? "";
+            if (item.type === "command_execution") {
+              if (ev.type === "item.started") {
+                toolCalls++;
+                req.onEvent({ type: "tool_use", tool: "shell", input: { command: item.command } });
+              } else req.onEvent({ type: "tool_result", tool: "shell", ok: item.exit_code === 0, summary: String(item.aggregated_output ?? "").slice(0, 500) });
+            }
+            if (ev.type === "item.completed" && item.type === "file_change") req.onEvent({ type: "tool_use", tool: "file_change", input: { changes: item.changes } });
+          } else if (ev.type === "turn.completed") {
+            inputTokens = ev.usage?.input_tokens;
+            outputTokens = ev.usage?.output_tokens;
+          } else if (ev.type === "turn.failed" || ev.type === "error") {
+            failure = String(ev.error?.message ?? ev.message ?? "Codex error");
+          }
+        },
+      });
+      const usage = { inputTokens, outputTokens, costKind: "subscription" as const, durationMs: res.durationMs, toolCalls };
+      if (res.cancelled) return { ok: false, error: { code: "CANCELLED", message: "Execution cancelled", retryable: false }, usage };
+      if (res.timedOut) return { ok: false, error: { code: "TIMEOUT", message: `Timed out after ${req.timeoutSec}s`, retryable: true }, usage };
+      const err = classify(failure ?? (res.exitCode !== 0 ? res.stderr : ""), res.exitCode);
+      if (err) return { ok: false, error: err, rawText: lastMessage, usage, externalSessionId: threadId };
+      try {
+        return { ok: true, output: JSON.parse(lastMessage), rawText: lastMessage, usage, externalSessionId: threadId };
+      } catch {
+        return { ok: false, error: { code: "INVALID_OUTPUT", message: "Codex final message was not valid JSON", retryable: true }, rawText: lastMessage, usage };
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true }).catch(() => {});
+    }
+  },
+};
+
+function classify(text: string, exitCode: number | null): NormalizedError | null {
+  if (!text && exitCode === 0) return null;
+  const lower = text.toLowerCase();
+  if (/usage limit|rate limit|429|quota/.test(lower)) return { code: "PROVIDER_LIMITED", message: "Codex usage limit reached", retryable: true };
+  if (/not logged in|unauthorized|401|login/.test(lower)) return { code: "PROVIDER_UNAUTHENTICATED", message: "Codex is not authenticated", retryable: false };
+  if (!text) return { code: "EXECUTION_ERROR", message: `codex exited with code ${exitCode}`, retryable: true };
+  return { code: "EXECUTION_ERROR", message: text.slice(0, 1000), retryable: true };
+}
