@@ -37,7 +37,11 @@ function Assistant() {
     mutationFn: (p: { title?: string; objective?: string }) => post<{ mission: Mission }>("/api/missions", { title: p.title, objective: p.objective }),
     onSuccess: (r) => router.push(`/missions/${r.mission.id}`),
   });
-  useEffect(() => end.current?.scrollIntoView({ behavior: "smooth" }), [q.data?.messages.length, q.data?.pending]);
+  // Block body is required: modern browsers return a Promise from scrollIntoView, and an
+  // expression body would hand it to React as the effect cleanup, which throws on unmount.
+  useEffect(() => {
+    end.current?.scrollIntoView({ behavior: "smooth" });
+  }, [q.data?.messages.length, q.data?.pending]);
 
   if (q.isLoading) return <Loading />;
   const d = q.data;
