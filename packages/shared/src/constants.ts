@@ -1,4 +1,5 @@
 export const QUEUES = {
+  providerHealth: "hq-provider-health",
   /** Agent task executions. Job id = execution id (idempotent enqueue). */
   agentExecutions: "hq-agent-executions",
   /** Orchestrator ticks: advance a mission's state machine. Job id = mission id + version. */

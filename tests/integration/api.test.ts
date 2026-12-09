@@ -1,8 +1,12 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../../apps/api/src/app";
+import { startProviderHealthWorker } from "../../apps/worker/src/provider-health";
+import { providerRegistry } from "@hq/provider-adapters";
 import { hashPassword } from "../../apps/api/src/auth";
 import { credentials, organizationMembers, users } from "@hq/database";
 import { createInfra, createOrganization, hireCoreTeam } from "@hq/orchestration";
@@ -57,6 +61,63 @@ afterAll(async () => {
   await app.close();
   await infra.close();
   await h.dbh.close();
+});
+
+describe("worker-only CLI health checks", () => {
+  it.each(["codex", "claude-code"])("routes %s through Redis and persists the worker result", async (key) => {
+    const providers = providerRegistry({});
+    const adapter = providers.get(key)!;
+    // A deliberately absent worker executable exercises the real adapter without a live account.
+    const missingBinary = "/missing-worker-cli/health-regression";
+    providers.set(key, { ...adapter, healthCheck: (_, signal) => adapter.healthCheck({ binaryPath: missingBinary }, signal) });
+    const apiAdapter = h.ctx.providers.get(key)!;
+    h.ctx.providers.set(key, { ...apiAdapter, healthCheck: () => { throw new Error("API attempted local CLI execution"); } });
+    const connection = infra.raw.redis.duplicate();
+    const worker = startProviderHealthWorker(providers, connection, new Map());
+    try {
+      await worker.waitUntilReady();
+      const list = () => app.inject({ url: "/api/providers", headers: as(founder) });
+      const { id } = (await list()).json().configurations.find((p: { providerKey: string }) => p.providerKey === key);
+      const url = `/api/providers/${id}/health`;
+      expect((await app.inject({ method: "POST", url, headers: as(other) })).statusCode).toBe(404);
+      const res = await app.inject({ method: "POST", url, headers: as(founder) });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().health).toMatchObject({ status: "unavailable", detail: { reason: expect.stringMatching(/worker/i) } });
+      const saved = (await list()).json().configurations.find((p: { id: string }) => p.id === id);
+      expect(saved).toMatchObject({ health: "unavailable", healthDetail: res.json().health.detail, lastHealthCheckAt: expect.any(String) });
+    } finally {
+      h.ctx.providers.set(key, apiAdapter);
+      await worker.close();
+      connection.disconnect();
+    }
+  });
+});
+
+// Build the worker image and set HQ_TEST_WORKER_IMAGE to exercise the actual Docker entrypoint.
+it.skipIf(!process.env.HQ_TEST_WORKER_IMAGE)("checks an isolated Docker worker with installed, signed-out CLIs", async () => {
+  const docker = promisify(execFile);
+  const inside = (url: string) => {
+    const target = new URL(url);
+    if (["127.0.0.1", "localhost"].includes(target.hostname)) target.hostname = "host.docker.internal";
+    return target.href;
+  };
+  const { stdout } = await docker("docker", [
+    "run", "--rm", "-d", "--add-host=host.docker.internal:host-gateway",
+    "-e", "DATABASE_URL", "-e", "REDIS_URL", "-e", "HQ_MASTER_KEY", process.env.HQ_TEST_WORKER_IMAGE!,
+  ], { env: { ...process.env, DATABASE_URL: inside(TEST_URL), REDIS_URL: inside(process.env.TEST_REDIS_URL ?? config.REDIS_URL), HQ_MASTER_KEY: config.HQ_MASTER_KEY } });
+  const container = stdout.trim();
+  try {
+    await docker("docker", ["exec", container, "bwrap", "--version"]);
+    for (const key of ["codex", "claude-code"]) {
+      const rows = (await app.inject({ url: "/api/providers", headers: as(founder) })).json().configurations;
+      const { id } = rows.find((p: { providerKey: string }) => p.providerKey === key);
+      const res = await app.inject({ method: "POST", url: "/api/providers/" + id + "/health", headers: as(founder) });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().health.status).toBe("unauthenticated");
+    }
+  } finally {
+    await docker("docker", ["stop", container]);
+  }
 });
 
 describe("authentication & sessions", () => {

@@ -25,7 +25,7 @@ export default function ProvidersPage() {
   const q = useQuery({ queryKey: ["providers"], queryFn: () => api<{ adapters: Adapter[]; configurations: ProviderConfig[] }>("/api/providers") });
   const [err, setErr] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["providers"] });
-  const check = useMutation({ mutationFn: (id: string) => post(`/api/providers/${id}/health`), onSettled: refresh, onError: (e) => setErr(errorMessage(e)) });
+  const check = useMutation({ onMutate: () => setErr(null), mutationFn: (id: string) => post(`/api/providers/${id}/health`), onSettled: refresh, onError: (e) => setErr(errorMessage(e)) });
   const upd = useMutation({ mutationFn: (p: { id: string; body: Record<string, unknown> }) => patch(`/api/providers/${p.id}`, p.body), onSettled: refresh, onError: (e) => setErr(errorMessage(e)) });
   const [adding, setAdding] = useState({ providerKey: "", apiKey: "", baseUrl: "", economy: "", standard: "", strong: "" });
   const add = useMutation({
@@ -52,7 +52,7 @@ export default function ProvidersPage() {
     <div className="mx-auto max-w-4xl space-y-6">
       <PageHeader title="AI providers" subtitle="Routing order: pinned provider → subscription CLIs → local models → paid APIs (only if authorized in Settings) → manual." />
       <Notice>
-        Subscription CLIs (Claude Code, Codex) run with the login on this server via their official headless modes. HQ never reuses browser sessions or scrapes chat apps. When a subscription hits its usage limit, work pauses until the reported reset time unless you have authorized paid API fallback.
+        Subscription CLIs (Claude Code, Codex) run with the login inside the worker via their official headless modes. HQ never reuses browser sessions or scrapes chat apps. When a subscription hits its usage limit, work pauses until the reported reset time unless you have authorized paid API fallback.
       </Notice>
       {err && <ErrorBox error={err} />}
       <div className="space-y-3">
@@ -86,6 +86,7 @@ export default function ProvidersPage() {
                   </div>
                 )}
               </div>
+              {typeof detail.reason === "string" && <Notice tone="amber">{detail.reason}</Notice>}
               {limited && <Notice tone="amber">Usage limit reached — routing resumes after {dt(p.limitedUntil)}.</Notice>}
               <dl className="mt-3 grid gap-2 text-xs sm:grid-cols-4">
                 {["economy", "standard", "strong"].map((t) => (

@@ -20,7 +20,7 @@ const Upsert = z.object({
   priority: z.number().int().min(0).max(10_000).optional(),
 });
 
-export async function registerProviderRoutes(app: FastifyInstance, { ctx }: AppDeps) {
+export async function registerProviderRoutes(app: FastifyInstance, { ctx, infra }: AppDeps) {
   app.get("/api/providers", async (req) => {
     const a = requireOrg(req);
     const rows = await ctx.db.select().from(providerConfigurations).where(eq(providerConfigurations.organizationId, a.orgId)).orderBy(asc(providerConfigurations.priority));
@@ -89,12 +89,20 @@ export async function registerProviderRoutes(app: FastifyInstance, { ctx }: AppD
     return { configuration: row };
   });
 
-  app.post("/api/providers/:id/health", async (req) => {
+  app.post("/api/providers/:id/health", async (req, reply) => {
     const a = requireOrg(req, "admin");
     const { id } = parse(IdParam, req.params);
     const [row] = await ctx.db.select().from(providerConfigurations).where(and(eq(providerConfigurations.id, id), eq(providerConfigurations.organizationId, a.orgId))).limit(1);
     if (!row) throw new HqError("NOT_FOUND", "Provider not found");
-    const result = await checkProviderHealth(ctx, ctx.db, row);
-    return { health: result };
+    const ctrl = new AbortController();
+    const cancel = () => ctrl.abort();
+    reply.raw.once("close", cancel);
+    try {
+      if (reply.raw.destroyed) cancel();
+      const health = await checkProviderHealth(ctx, ctx.db, row, (key) => infra.checkCliHealth(key, ctrl.signal));
+      return { health };
+    } finally {
+      reply.raw.off("close", cancel);
+    }
   });
 }

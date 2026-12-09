@@ -1,7 +1,7 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { routeExecution, type ReasoningTier, type RoutableProvider, type RouteResult } from "@hq/agent-runtime";
 import { organizations, providerConfigurations, type DbOrTx } from "@hq/database";
-import type { ProviderSettingsInput } from "@hq/provider-adapters";
+import type { HealthResult, ProviderSettingsInput } from "@hq/provider-adapters";
 import type { HqContext } from "./context";
 import { readCredential } from "./credentials";
 
@@ -57,20 +57,20 @@ export async function adapterSettings(ctx: Pick<HqContext, "vault">, db: DbOrTx,
 }
 
 /** Runs a real health check and persists the result. */
-export async function checkProviderHealth(ctx: Pick<HqContext, "providers" | "vault">, db: DbOrTx, row: ProviderRow) {
+export async function checkProviderHealth(ctx: Pick<HqContext, "providers" | "vault">, db: DbOrTx, row: ProviderRow, checkCli: (key: string) => Promise<HealthResult>) {
   const adapter = ctx.providers.get(row.providerKey);
   if (!adapter) throw new Error(`Unknown provider ${row.providerKey}`);
-  const result = await adapter.healthCheck(await adapterSettings(ctx, db, row));
-  const settings = { ...row.settings };
-  if (result.models?.length) settings.models = result.models;
+  const result = adapter.mode === "subscription"
+    ? await checkCli(row.providerKey)
+    : await adapter.healthCheck(await adapterSettings(ctx, db, row));
   await db
     .update(providerConfigurations)
     .set({
       health: result.status,
       healthDetail: result.detail,
       lastHealthCheckAt: new Date(),
-      settings,
-      limitedUntil: result.status === "healthy" ? null : row.limitedUntil,
+      settings: result.models?.length ? sql`jsonb_set(${providerConfigurations.settings}, '{models}', ${JSON.stringify(result.models)}::jsonb)` : undefined,
+      limitedUntil: result.status === "healthy" ? null : undefined,
     })
     .where(eq(providerConfigurations.id, row.id));
   return result;

@@ -1,3 +1,4 @@
+import { startProviderHealthWorker } from "./provider-health";
 import os from "node:os";
 import { Worker } from "bullmq";
 import { createRuntime, runExecution, tickMission } from "@hq/orchestration";
@@ -55,7 +56,9 @@ const ticks = new Worker(
   { connection: infra.raw.redis.duplicate(), concurrency: 4 },
 );
 
-for (const w of [executions, ticks]) {
+const health = startProviderHealthWorker(ctx.providers, infra.raw.redis.duplicate(), running);
+
+for (const w of [executions, ticks, health]) {
   w.on("failed", (job, err) => ctx.log.error({ queue: w.name, jobId: job?.id, err: err.message }, "job failed"));
   w.on("error", (err) => ctx.log.error({ queue: w.name, err: err.message }, "worker error"));
 }
@@ -71,7 +74,7 @@ async function shutdown(signal: string) {
   const grace = setTimeout(() => {
     for (const c of running.values()) c.abort();
   }, 30_000);
-  await Promise.allSettled([executions.close(), ticks.close()]);
+  await Promise.allSettled([executions.close(), ticks.close(), health.close()]);
   clearTimeout(grace);
   await sub.quit().catch(() => {});
   await close();

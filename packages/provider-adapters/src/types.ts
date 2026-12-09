@@ -95,6 +95,6 @@ export interface ProviderAdapter {
   description: string;
   capabilities: ProviderCapabilities;
   /** Real check: binary present + authenticated, or API reachable with key. */
-  healthCheck(settings: ProviderSettingsInput): Promise<HealthResult>;
+  healthCheck(settings: ProviderSettingsInput, signal?: AbortSignal): Promise<HealthResult>;
   execute(req: ExecutionRequest, settings: ProviderSettingsInput): Promise<ExecutionResult>;
 }

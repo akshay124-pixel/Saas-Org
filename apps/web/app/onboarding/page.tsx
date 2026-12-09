@@ -189,6 +189,7 @@ function StepProviders(ctx: StepCtx) {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["providers"], queryFn: () => api<{ configurations: ProviderConfig[] }>("/api/providers") });
   const check = useMutation({
+    onMutate: () => ctx.setError(null),
     mutationFn: (id: string) => post(`/api/providers/${id}/health`),
     onSettled: () => qc.invalidateQueries({ queryKey: ["providers"] }),
     onError: (e) => ctx.setError(errorMessage(e)),
@@ -201,7 +202,7 @@ function StepProviders(ctx: StepCtx) {
   return (
     <StepCard
       title="AI providers"
-      intro={<>HQ runs agents through official CLIs signed in on this server (subscription first). Run a real health check; enable only providers that pass. Paid API keys can be added later under AI providers and are never used without your authorization.</>}
+      intro={<>HQ runs agents through official CLIs authenticated in the worker (subscription first). Run a real health check; enable only providers that pass. Paid API keys can be added later under AI providers and are never used without your authorization.</>}
       footer={<Button variant="primary" onClick={() => ctx.advance()}>{usable ? "Continue" : "Continue without a provider"}</Button>}
     >
       {q.isLoading && <Loading />}
@@ -213,6 +214,7 @@ function StepProviders(ctx: StepCtx) {
               <div className="text-xs text-faint">
                 {p.providerKey} · {p.effectiveMode}
                 {p.healthDetail && typeof p.healthDetail.authMethod === "string" ? ` · signed in via ${p.healthDetail.authMethod}` : ""}
+                {typeof p.healthDetail?.reason === "string" && (" · " + p.healthDetail.reason)}
                 {p.healthDetail && typeof p.healthDetail.message === "string" ? ` · ${p.healthDetail.message}` : ""}
               </div>
             </div>
@@ -228,7 +230,7 @@ function StepProviders(ctx: StepCtx) {
           </div>
         ))}
       </div>
-      {!usable && q.data && <Notice tone="amber">No healthy provider is enabled yet. Missions will wait (status “Blocked: no provider”) until one is. Sign in on the server with <code className="font-mono">claude</code> or <code className="font-mono">codex login</code>, then check again. “Manual” lets you paste results yourself.</Notice>}
+      {!usable && q.data && <Notice tone="amber">No healthy provider is enabled yet. Missions will wait (status “Blocked: no provider”) until one is. Sign in from the worker with <code className="font-mono">claude</code> or <code className="font-mono">codex login</code>, then check again. “Manual” lets you paste results yourself.</Notice>}
     </StepCard>
   );
 }

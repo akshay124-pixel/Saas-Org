@@ -46,17 +46,20 @@ export const codexAdapter: ProviderAdapter = {
     limitReporting: false,
   },
 
-  async healthCheck(settings) {
+  async healthCheck(settings, signal = new AbortController().signal) {
     const launch = resolveCodex(settings);
     if (!launch) return { status: "unavailable", detail: { reason: "codex CLI not found (npm i -g @openai/codex)" } };
-    const ctrl = new AbortController();
-    const res = await runProcess({ command: launch.command, args: [...launch.prefix, "login", "status"], timeoutMs: 20_000, signal: ctrl.signal, env: childEnv() });
+    const res = await runProcess({ command: launch.command, args: [...launch.prefix, "login", "status"], timeoutMs: 20_000, signal, env: childEnv() });
     const out = `${res.stdout}\n${res.stderr}`;
-    if (/not logged in/i.test(out)) return { status: "unauthenticated", detail: { reason: "Run `codex login`" } };
+    signal.throwIfAborted();
+    if (res.timedOut) return { status: "unavailable", detail: { reason: "Codex login status timed out in the worker." } };
+    if (/not logged in/i.test(out)) return { status: "unauthenticated", detail: { reason: "Run `codex login` inside the worker" } };
     const chatgpt = /chatgpt/i.test(out);
     const apiKey = /api key/i.test(out);
-    if (!chatgpt && !apiKey) return { status: "unavailable", detail: { reason: "Unrecognized login status", output: out.slice(0, 300) } };
-    const version = await runProcess({ command: launch.command, args: [...launch.prefix, "--version"], timeoutMs: 15_000, signal: ctrl.signal, env: childEnv() });
+    if (res.exitCode !== 0 || (!chatgpt && !apiKey)) return { status: "unavailable", detail: { reason: "Codex login status failed. Run codex login status inside the worker." } };
+    signal.throwIfAborted();
+    const version = await runProcess({ command: launch.command, args: [...launch.prefix, "--version"], timeoutMs: 15_000, signal, env: childEnv() });
+    if (version.exitCode !== 0 || version.timedOut || version.cancelled) return { status: "unavailable", detail: { reason: "CLI version check failed. Check the worker installation and retry." } };
     return {
       status: "healthy",
       detail: { authMethod: chatgpt ? "chatgpt" : "api_key", effectiveMode: chatgpt ? "subscription" : "api", version: version.stdout.trim() },

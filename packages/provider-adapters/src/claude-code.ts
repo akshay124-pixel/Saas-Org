@@ -82,19 +82,23 @@ export const claudeCodeAdapter: ProviderAdapter = {
     limitReporting: true,
   },
 
-  async healthCheck(settings) {
+  async healthCheck(settings, signal = new AbortController().signal) {
     const bin = binary(settings);
     if (!bin) return { status: "unavailable", detail: { reason: "claude binary not found on PATH" } };
-    const ctrl = new AbortController();
-    const res = await runProcess({ command: bin, args: ["auth", "status"], timeoutMs: 20_000, signal: ctrl.signal, env: childEnv() });
+    const res = await runProcess({ command: bin, args: ["auth", "status"], timeoutMs: 20_000, signal, env: childEnv() });
+    signal.throwIfAborted();
+    if (res.timedOut) return { status: "unavailable", detail: { reason: "Claude auth status timed out in the worker." } };
     if (res.exitCode !== 0 && !res.stdout.trim()) {
-      return { status: "unavailable", detail: { reason: "claude auth status failed", stderr: res.stderr.slice(0, 500) } };
+      return { status: "unavailable", detail: { reason: "Run claude auth status inside the worker and check the CLI installation." } };
     }
     try {
       const info = JSON.parse(res.stdout) as { loggedIn?: boolean; authMethod?: string; subscriptionType?: string };
-      if (!info.loggedIn) return { status: "unauthenticated", detail: { reason: "Run `claude` and log in, or `claude auth login`" } };
+      if (info.loggedIn === false) return { status: "unauthenticated", detail: { reason: "Run `claude` and log in, or `claude auth login`" } };
+      if (res.exitCode !== 0 || info.loggedIn !== true) return { status: "unavailable", detail: { reason: "Check claude auth status inside the worker." } };
       const effectiveMode = info.authMethod === "claude.ai" ? "subscription" : "api";
-      const version = await runProcess({ command: bin, args: ["--version"], timeoutMs: 15_000, signal: ctrl.signal, env: childEnv() });
+      signal.throwIfAborted();
+      const version = await runProcess({ command: bin, args: ["--version"], timeoutMs: 15_000, signal, env: childEnv() });
+      if (version.exitCode !== 0 || version.timedOut || version.cancelled) return { status: "unavailable", detail: { reason: "CLI version check failed. Check the worker installation and retry." } };
       return {
         status: "healthy",
         detail: { authMethod: info.authMethod, subscriptionType: info.subscriptionType, effectiveMode, version: version.stdout.trim(), binary: bin },
@@ -102,7 +106,7 @@ export const claudeCodeAdapter: ProviderAdapter = {
         models: ["haiku", "sonnet", "opus"],
       } satisfies HealthResult;
     } catch {
-      return { status: "unavailable", detail: { reason: "Unrecognized auth status output", stdout: res.stdout.slice(0, 300) } };
+      return { status: "unavailable", detail: { reason: "Unrecognized auth status. Check claude auth status inside the worker." } };
     }
   },
 

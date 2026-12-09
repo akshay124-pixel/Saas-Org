@@ -20,12 +20,13 @@ ENV NODE_ENV=production APP=${APP}
 # The worker drives the official subscription CLIs headlessly. Log in once inside the container:
 #   docker compose exec -it worker claude      (then /login)   and   docker compose exec -it worker codex login
 # Credentials persist in the cli-home volume. HQ never handles these credentials.
-RUN if [ "$APP" = "worker" ]; then npm i -g @anthropic-ai/claude-code @openai/codex; fi
-COPY --from=deps /app ./
-COPY tsconfig.base.json ./
-COPY packages ./packages
-COPY apps/${APP} ./apps/${APP}
-RUN mkdir -p /var/hq/workspaces && chown -R node:node /var/hq /app
+RUN if [ "$APP" = "worker" ]; then apt-get update && apt-get install -y --no-install-recommends bubblewrap \
+ && rm -rf /var/lib/apt/lists/* && npm i -g @anthropic-ai/claude-code @openai/codex; fi
+COPY --chown=node:node --from=deps /app ./
+COPY --chown=node:node tsconfig.base.json ./
+COPY --chown=node:node packages ./packages
+COPY --chown=node:node apps/${APP} ./apps/${APP}
+RUN mkdir -p /var/hq/workspaces && chown node:node /app /var/hq /var/hq/workspaces
 USER node
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["sh", "-c", "exec node --import tsx apps/${APP}/src/main.ts"]

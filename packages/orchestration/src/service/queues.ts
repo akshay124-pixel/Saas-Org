@@ -1,6 +1,9 @@
 import { defaultRepeatStrategy, Queue } from "bullmq";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type { HealthResult } from "@hq/provider-adapters";
 import { Redis } from "ioredis";
-import { CANCEL_CHANNEL, QUEUES, realtimeChannel } from "@hq/shared";
+import { CANCEL_CHANNEL, HqError, QUEUES, realtimeChannel } from "@hq/shared";
 import type { QueueBridge, RealtimeMessage } from "./context";
 
 export function isRunnableSchedule(pattern: string, timezone = "UTC"): boolean {
@@ -17,6 +20,7 @@ export function redisConnection(url: string) {
 }
 
 export interface Infra {
+  checkCliHealth(providerKey: string, signal: AbortSignal): Promise<HealthResult>;
   queues: QueueBridge;
   publish(orgId: string, msg: RealtimeMessage): Promise<void>;
   signalCancel(executionId: string): Promise<void>;
@@ -30,7 +34,34 @@ export function createInfra(redisUrl: string): Infra {
   const executions = new Queue(QUEUES.agentExecutions, opts);
   const orchestrator = new Queue(QUEUES.orchestrator, opts);
   const deadLetter = new Queue(QUEUES.deadLetter, opts);
+  const healthRedis = redis.duplicate({ commandTimeout: 3000, maxRetriesPerRequest: 1 });
+  const health = new Queue<{ providerKey: string; deadline: number }, HealthResult>(QUEUES.providerHealth, { connection: healthRedis });
   return {
+    async checkCliHealth(providerKey, requestSignal) {
+      const id = randomUUID();
+      const timeout = 45_000;
+      const deadline = Date.now() + timeout;
+      const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(timeout)]);
+      try {
+        signal.throwIfAborted();
+        if (healthRedis.status !== "ready") throw new Error("Redis is offline");
+        await health.add("check", { providerKey, deadline }, { jobId: id, attempts: 1, removeOnComplete: { age: 60, count: 1000 }, removeOnFail: 100 });
+        while (!signal.aborted) {
+          const job = await health.getJob(id);
+          if (!job || job.failedReason) throw new Error("Health job failed");
+          signal.throwIfAborted();
+          if (job.returnvalue) return job.returnvalue;
+          await delay(250, undefined, { signal });
+        }
+      } catch {
+        if (!signal.aborted) throw new HqError("PROVIDER_UNAVAILABLE", "Worker health check failed. Check Redis connectivity and worker logs, then retry.");
+      }
+      // Remove waiting work and interrupt a probe already claimed by a worker.
+      void health.remove(id).catch(() => {});
+      void redis.publish(CANCEL_CHANNEL, id).catch(() => {});
+      if (requestSignal.aborted) throw new HqError("CANCELLED", "Provider check cancelled");
+      throw new HqError("TIMEOUT", "Provider check timed out. Check that the worker is running and connected to Redis.");
+    },
     raw: { executions, orchestrator, deadLetter, redis },
     queues: {
       async enqueueExecution(executionId, delayMs) {
@@ -54,7 +85,8 @@ export function createInfra(redisUrl: string): Infra {
       await redis.publish(CANCEL_CHANNEL, executionId);
     },
     async close() {
-      await Promise.allSettled([executions.close(), orchestrator.close(), deadLetter.close()]);
+      await Promise.allSettled([executions.close(), orchestrator.close(), deadLetter.close(), health.close()]);
+      healthRedis.disconnect();
       redis.disconnect();
     },
   };
