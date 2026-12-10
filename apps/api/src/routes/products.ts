@@ -17,8 +17,8 @@ import {
   SafeFetchError,
   syncCheckout,
   vercelDeployments,
+  VercelError,
   vercelFindProject,
-  vercelWhoAmI,
 } from "@hq/integrations";
 import { ingestDocument } from "@hq/knowledge";
 import { appendAudit, createMission, emitEvent, readCredential, revokeCredential, storeCredential } from "@hq/orchestration";
@@ -237,16 +237,18 @@ export async function registerProductRoutes(app: FastifyInstance, { ctx }: AppDe
     const a = requireOrg(req, "admin");
     const { id } = parse(IdParam, req.params);
     const p = await owned(a.orgId, id);
-    const body = parse(z.object({ project: z.string().min(1).max(120), teamId: z.string().max(80).nullable().optional(), token: z.string().min(10).max(300).optional() }), req.body);
+    const body = parse(z.object({ project: z.string().trim().min(1).max(120), teamId: z.string().trim().max(80).nullable().optional().transform((t) => t || null), token: z.string().trim().min(10).max(300).optional() }), req.body);
     const [existing] = await ctx.db.select().from(productIntegrations).where(and(eq(productIntegrations.productId, id), eq(productIntegrations.kind, "vercel"))).limit(1);
     const token = body.token ?? (existing?.credentialId ? await readCredential(ctx.db, ctx.vault, a.orgId, existing.credentialId) : null);
     if (!token) throw new HqError("BAD_REQUEST", "A Vercel token is required");
-    let who, project, deps;
+    // Verify at project level only: GET /v9/projects/{id}?teamId=… proves read access.
+    // Account-level /v2/user is not used: team-scoped tokens cannot read it.
+    let project, deps;
     try {
-      who = await vercelWhoAmI(token);
       project = await vercelFindProject(token, body.project, body.teamId);
       deps = await vercelDeployments(token, project.id, body.teamId);
     } catch (e) {
+      req.log.warn({ ...(e instanceof VercelError ? e.diagnostic : { provider: "vercel", error: (e as Error).name }), productId: id, teamScoped: Boolean(body.teamId), newToken: Boolean(body.token) }, "vercel connect failed");
       await setStep(ctx.db, id, "vercel", "error", (e as Error).message);
       throw new HqError("BAD_REQUEST", `Vercel: ${(e as Error).message}`);
     }
@@ -255,7 +257,7 @@ export async function registerProductRoutes(app: FastifyInstance, { ctx }: AppDe
       if (credentialId) await revokeCredential(ctx.db, a.orgId, credentialId);
       credentialId = await storeCredential(ctx.db, ctx.vault, { organizationId: a.orgId, kind: "vercel_token", label: `Vercel · ${project.name}`, secret: body.token });
     }
-    const values = { organizationId: a.orgId, productId: id, kind: "vercel", status: "connected" as const, credentialId, config: { projectId: project.id, projectName: project.name, teamId: body.teamId ?? null, framework: project.framework, account: who.username, link: project.link }, lastCheckedAt: new Date(), lastSyncedAt: new Date(), lastError: null };
+    const values = { organizationId: a.orgId, productId: id, kind: "vercel", status: "connected" as const, credentialId, config: { projectId: project.id, projectName: project.name, teamId: body.teamId, framework: project.framework, account: project.accountId, link: project.link }, lastCheckedAt: new Date(), lastSyncedAt: new Date(), lastError: null };
     if (existing) await ctx.db.update(productIntegrations).set(values).where(eq(productIntegrations.id, existing.id));
     else await ctx.db.insert(productIntegrations).values(values);
     await ctx.db.delete(deployments).where(eq(deployments.productId, id));
