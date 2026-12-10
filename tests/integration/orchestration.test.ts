@@ -10,6 +10,7 @@ import {
   missions,
   notifications,
   organizations,
+  productIntegrations,
   products,
   providerConfigurations,
   tasks,
@@ -333,6 +334,38 @@ describe("governance invariants", () => {
     expect((await productContext(ctx.db, other.org.id, productId))?.product.id).toBe(productId);
     await expect(createMission(ctx, { organizationId: orgId, objective: "Scheduled review", productId, source: "schedule" }))
       .rejects.toMatchObject({ code: "BAD_REQUEST" });
+  });
+
+  it("links product missions created without a productId (chat, recommendation, auto-detect UI) and keeps the link through execution", async () => {
+    const s = await seedOrg(ctx, "Product resolution");
+    const org = s.org.id;
+    const [web] = await ctx.db.insert(products).values({ organizationId: org, name: "Zephyr", slug: "zephyr", liveUrl: "https://zephyr-shop.example" }).returning();
+    await ctx.db.insert(productIntegrations).values({ organizationId: org, productId: web!.id, kind: "vercel", status: "connected", config: { projectId: "prj_test", projectName: "zephyr-web" } });
+    // One product + clearly product work, no name mentioned: selected automatically.
+    const m = await createMission(ctx, { organizationId: org, objective: "Report the latest Vercel deployment status and commit." });
+    expect(m.productId).toBe(web!.id);
+    await h.drain();
+    const execs = await ctx.db.select().from(agentExecutions).where(and(eq(agentExecutions.missionId, m.id), eq(agentExecutions.purpose, "task")));
+    expect(execs.length).toBeGreaterThan(0);
+    for (const e of execs) expect((e.input as { resources?: { productId?: string; vercel?: boolean } }).resources).toMatchObject({ productId: web!.id, vercel: true });
+    // Generic org-wide work stays unlinked.
+    expect((await createMission(ctx, { organizationId: org, objective: "Draft a hiring plan for next quarter." })).productId).toBeNull();
+
+    const [api] = await ctx.db.insert(products).values({ organizationId: org, name: "Ledger API", slug: "ledger-api" }).returning();
+    await ctx.db.insert(productIntegrations).values({ organizationId: org, productId: api!.id, kind: "github", status: "connected", config: { repository: "acme/ledger-service" } });
+    // Several products and nothing identifies one: refuse rather than create an unlinked product mission.
+    await expect(createMission(ctx, { organizationId: org, objective: "Fix the failing production build." }))
+      .rejects.toMatchObject({ code: "BAD_REQUEST", details: { reason: "PRODUCT_REQUIRED", candidates: expect.arrayContaining([{ id: web!.id, name: "Zephyr" }, { id: api!.id, name: "Ledger API" }]) } });
+    // Resolved from context: repo name, live URL host, product name, legacy prefix.
+    expect((await createMission(ctx, { organizationId: org, objective: "Review open bugs in acme/ledger-service." })).productId).toBe(api!.id);
+    expect((await createMission(ctx, { organizationId: org, objective: "Why is zephyr-shop.example slow?" })).productId).toBe(web!.id);
+    expect((await createMission(ctx, { organizationId: org, title: "Ledger API rollback plan", objective: "Prepare a rollback plan." })).productId).toBe(api!.id);
+    expect((await createMission(ctx, { organizationId: org, objective: "[Product: Zephyr] Audit the checkout." })).productId).toBe(web!.id);
+    // Both named: ambiguous. Explicit organization-wide choice is respected.
+    await expect(createMission(ctx, { organizationId: org, objective: "Compare Zephyr and Ledger API deploys." })).rejects.toMatchObject({ details: { reason: "PRODUCT_REQUIRED" } });
+    expect((await createMission(ctx, { organizationId: org, objective: "Fix the failing production build.", productId: null })).productId).toBeNull();
+    // Another tenant's product names never resolve here.
+    expect((await createMission(ctx, { organizationId: orgId, objective: "Draft notes about Zephyr." })).productId).not.toBe(web!.id);
   });
 
   it("audit log is append-only and hash-chained", async () => {

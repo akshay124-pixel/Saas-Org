@@ -63,15 +63,10 @@ export async function createMission(
   const mission = await ctx.db.transaction(async (tx) => {
     const [org] = await tx.select().from(organizations).where(eq(organizations.id, input.organizationId)).limit(1);
     if (!org) throw new Error("Organization not found");
-    let productId = input.productId ?? null;
-    if (!productId) {
-      const label = /^\[Product: ([^\]]+)\]/i.exec(input.objective)?.[1];
-      if (label) {
-        const matches = await tx.select({ id: products.id }).from(products).where(and(eq(products.organizationId, input.organizationId), eq(products.name, label))).limit(2);
-        if (matches.length !== 1) throw new HqError("BAD_REQUEST", "Select the product for this mission");
-        productId = matches[0]!.id;
-      }
-    }
+    // undefined = resolve from the text; null = the founder explicitly chose organization-wide.
+    const productId = input.productId === undefined
+      ? await resolveMissionProduct(tx, input.organizationId, `${input.title ?? ""}\n${input.objective}`)
+      : input.productId;
     if (productId && !await findOrganizationProduct(tx, input.organizationId, productId)) {
       throw new HqError("BAD_REQUEST", "Product not found");
     }
@@ -737,6 +732,45 @@ async function notifyOnce(ctx: HqContext, tx: DbOrTx, orgId: string, kind: strin
 /* ------------------------------------------------------------------ */
 /* Context helpers                                                     */
 /* ------------------------------------------------------------------ */
+
+const PRODUCT_WORK = /\b(repo(sitory)?|source(\s+code)?|codebase|github|vercel|deploy(s|ed|ment|ments)?|build(\s+logs?)?|commits?|ci\/cd|pipeline|pull requests?|branch(es)?|production|staging|releases?|rollback|live\s+(site|url|app)|frontend|backend|bugs?)\b/i;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Resolve which registered product a new mission concerns, using only same-tenant data.
+ * Returns null for organization-wide work; throws PRODUCT_REQUIRED when product work is ambiguous,
+ * so a product-specific mission is never created without its product.
+ */
+export async function resolveMissionProduct(tx: DbOrTx, organizationId: string, text: string): Promise<string | null> {
+  const rows = await tx.select({ id: products.id, name: products.name, slug: products.slug, liveUrl: products.liveUrl }).from(products).where(eq(products.organizationId, organizationId));
+  if (!rows.length) return null;
+  const label = /^\[Product: ([^\]]+)\]/im.exec(text)?.[1]?.trim();
+  if (label) {
+    const exact = rows.filter((p) => p.name === label);
+    if (exact.length !== 1) throw productRequired(rows, "Select the product for this mission");
+    return exact[0]!.id;
+  }
+  const links = await tx.select({ productId: productIntegrations.productId, kind: productIntegrations.kind, config: productIntegrations.config }).from(productIntegrations)
+    .where(and(eq(productIntegrations.organizationId, organizationId), inArray(productIntegrations.kind, ["github", "vercel"])));
+  const matched = rows.filter((p) => {
+    const aliases = [p.name, p.slug];
+    try { if (p.liveUrl) aliases.push(new URL(p.liveUrl).hostname.replace(/^www\./, "")); } catch { /* invalid stored URL: ignore */ }
+    for (const l of links.filter((x) => x.productId === p.id)) {
+      const repo = l.kind === "github" ? String(l.config.repository ?? "") : "";
+      aliases.push(repo, repo.split("/")[1] ?? "", l.kind === "vercel" ? String(l.config.projectName ?? "") : "");
+    }
+    return aliases.some((a) => a && a.length >= 3 && new RegExp(`(^|[^\\w.-])${escapeRe(a)}($|[^\\w-])`, "i").test(text));
+  });
+  if (matched.length === 1) return matched[0]!.id;
+  if (matched.length > 1) throw productRequired(matched, "This mission mentions several products. Select one.");
+  if (!PRODUCT_WORK.test(text)) return null;
+  if (rows.length === 1) return rows[0]!.id;
+  throw productRequired(rows, "This mission concerns a product. Select which one.");
+}
+
+function productRequired(candidates: { id: string; name: string }[], message: string) {
+  return new HqError("BAD_REQUEST", message, { reason: "PRODUCT_REQUIRED", candidates: candidates.map(({ id, name }) => ({ id, name })) });
+}
 
 export async function productContext(tx: DbOrTx, organizationId: string, productId: string | null) {
   if (!productId) return null;

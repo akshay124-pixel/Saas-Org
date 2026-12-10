@@ -11,7 +11,7 @@ import { Badge, Button, Card, cx, Empty, ErrorBox, Loading, Notice, PageHeader, 
 import { api, post } from "@/lib/api";
 import { can, useAuth } from "@/lib/auth";
 import { ago, dt, num, span, titleCase, usd } from "@/lib/format";
-import type { Approval, Execution, Mission, Task } from "@/lib/types";
+import type { Approval, Execution, Mission, Product, Task } from "@/lib/types";
 
 interface Detail {
   mission: Mission;
@@ -44,6 +44,7 @@ export default function MissionDetailPage({ params }: { params: Promise<{ id: st
   const qc = useQueryClient();
   const auth = useAuth();
   const role = auth.data?.user?.role;
+  const products = useQuery({ queryKey: ["products"], queryFn: () => api<{ products: Product[] }>("/api/products") });
   const q = useQuery({ queryKey: ["mission", id], queryFn: () => api<Detail>(`/api/missions/${id}`), refetchInterval: (query) => (query.state.data?.testRuns?.some(r => ["queued", "running"].includes(r.status)) ? 2_000 : query.state.data && !TERMINAL.includes(query.state.data.mission.status) ? 15_000 : false) });
   const [selected, setSelected] = useState<string | null>(null);
   const [tab, setTab] = useState<"output" | "conversation" | "executions" | "artifacts">("output");
@@ -66,6 +67,7 @@ export default function MissionDetailPage({ params }: { params: Promise<{ id: st
   if (q.error) return <ErrorBox error={q.error} />;
   const d = q.data!;
   const m = d.mission;
+  const productName = products.data?.products.find((p) => p.id === m.productId)?.name;
   const task = d.tasks.find((t) => t.id === (selected ?? d.tasks[0]?.id));
   const out = (task?.output ?? null) as TaskOutput | null;
   const pendingApprovals = d.approvals.filter((a) => a.status === "pending" || a.status === "deferred");
@@ -84,7 +86,7 @@ export default function MissionDetailPage({ params }: { params: Promise<{ id: st
         title={m.title}
         subtitle={
           <span className="flex flex-wrap items-center gap-2">
-            <StatusBadge status={m.status} /> <span>{titleCase(m.source)}</span> · <span>created {dt(m.createdAt)}</span>
+            <StatusBadge status={m.status} /> <span>{titleCase(m.source)}</span> · {m.productId ? <Link href={`/products/${m.productId}`} className="hover:text-accent">{productName ?? "Product"}</Link> : <span>Organization-wide</span>} · <span>created {dt(m.createdAt)}</span>
             {d.tasks.length > 0 && <span>· {done}/{d.tasks.length} tasks done</span>}
           </span>
         }

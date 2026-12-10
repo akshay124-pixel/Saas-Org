@@ -83,10 +83,37 @@ tests/integration/live-resource-read.test.ts; tests/unit/repository-reader.test.
 - No Vercel credential on this machine → live Vercel retrieval unverified (unit tests cover client/error mapping).
 - Codex subscription quota reported exhausted; live run used claude-code instead.
 
+## Production incident 2026-12-10 — DevOps agent got no GitHub/Vercel tools
+Prod diagnostics (run by founder on VPS, read-only): all 4 missions had `product_id = NULL`; Start Now
+product's GitHub + Vercel integrations, checkout path/commit, DevOps `repo.read`/`integration.read`, and the
+reader/resource tools in the worker image were all present. With no productId, `productContext()` is null →
+no repo grant, no Vercel snapshot, web allowed → agent fell back to public APIs.
+
+Root cause: `createMission` only linked a product from an explicit id or a literal `[Product: X]` prefix.
+CEO-assistant "Create this mission" posts `{title, objective}` only; recommendation convert passed
+`r.productId` (often null). Every chat-launched mission was org-wide.
+
+Fix (generic, tenant-scoped, no hardcoded ids):
+- `resolveMissionProduct` (orchestration/service/missions.ts): productId omitted → match product name, slug,
+  GitHub repo (owner/name or name), Vercel project name, live-URL host in title+objective. 1 match → link;
+  >1 → 400 `details.reason=PRODUCT_REQUIRED` + candidates; none + product-work keywords (repo, deploy,
+  vercel, build, commit, production…) → the single product, or PRODUCT_REQUIRED if several; else org-wide.
+  Explicit `productId: null` = founder chose org-wide (respected). Explicit id still ownership-validated.
+- API `/api/missions` passes `undefined` vs `null` through; recommendation convert resolves when unlinked.
+- CEO assistant prompt asks for `[Product: <name>]` prefix or a clarify when unclear.
+- Web: assistant shows "Launch for <product>" buttons on PRODUCT_REQUIRED; New Mission default scope
+  "Detect from objective" (Organization-wide stays explicit); Mission Control has a Product column; mission
+  detail header links the product. `ApiError.details` + `productCandidates()` helper.
+- Persistence: tasks/executions read `m.productId`; test asserts every task execution's
+  `input.resources.productId` and `vercel: true` for the auto-linked mission.
+- The 4 cancelled prod missions were NOT touched (terminal; no resolver runs on them).
+Tests: orchestration.test.ts (resolver matrix + execution persistence + tenant isolation), api.test.ts (HTTP
+chat/manual payloads, PRODUCT_REQUIRED, explicit org-wide, list filter). unit 103 pass, integration 35 pass /
+3 skipped, lint 0 errors, build OK.
+Not yet verified: real-agent run on prod Start Now product (needs deploy; no prod/Vercel access from dev box).
+
 ## Exact next action
-1. Run the Vercel live leg:
-   `HQ_VERIFY_REAL_AGENT=1 HQ_VERIFY_PROVIDER=claude-code VERCEL_TOKEN=<read token> VERCEL_PROJECT_ID=<prj_...> [VERCEL_ORG_ID=<team_...>] npx vitest run --config vitest.integration.config.ts tests/integration/live-resource-read.test.ts`
-2. Commit, then deploy with authorization (see below).
+1. Deploy (see below), then run the production verification mission (see below) and record results here.
 
 ## Deployment / production verification
 Not deployed. No production data touched. Deploy (on VPS, existing compose files, volumes preserved):
@@ -96,3 +123,8 @@ Smoke test: open a product → GitHub card shows "read-only checkout @ <sha>" an
 create a product mission asking to cite a file as path:line → execution row shows
 "Source @ <sha> | N memory excerpts | Vercel snapshot | Web off"; mission reaches COMPLETED; previously
 BLOCKED source-access missions auto-resume once (check no duplicate executions per task).
+Prod verification mission (after deploy): New mission, scope "Detect from objective", objective
+"Read the Start Now repository's package.json and cite one line as path:line, then report the latest Vercel
+production deployment state and commit SHA. Do not use the public web." → Mission Control shows Product =
+Start Now; task execution input has resources.productId set, resources.vercel=true, resources.commit set;
+execution log shows mcp__hq_resources__read_file and vercel_deployment_info calls; resources.web=false.

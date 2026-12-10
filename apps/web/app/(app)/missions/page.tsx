@@ -7,7 +7,7 @@ import { useState } from "react";
 import { Button, Card, cx, Empty, ErrorBox, Loading, PageHeader, Progress, StatusBadge, Table, Td } from "@/components/ui";
 import { api } from "@/lib/api";
 import { ago, titleCase } from "@/lib/format";
-import type { Mission } from "@/lib/types";
+import type { Mission, Product } from "@/lib/types";
 
 const FILTERS: { label: string; status?: string }[] = [
   { label: "All" },
@@ -20,6 +20,8 @@ const FILTERS: { label: string; status?: string }[] = [
 export default function MissionsPage() {
   const [f, setF] = useState(0);
   const status = FILTERS[f]!.status;
+  const products = useQuery({ queryKey: ["products"], queryFn: () => api<{ products: Product[] }>("/api/products") });
+  const productName = (id: string | null) => (id ? products.data?.products.find((p) => p.id === id)?.name ?? "Product" : "Organization-wide");
   const q = useQuery({ queryKey: ["missions", status], queryFn: () => api<{ missions: Mission[] }>(`/api/missions${status ? `?status=${status}` : ""}`) });
   return (
     <div>
@@ -50,7 +52,7 @@ export default function MissionsPage() {
           </div>
         )}
         {q.data && q.data.missions.length > 0 && (
-          <Table head={["Mission", "Status", "Progress", "Source", "Updated"]}>
+          <Table head={["Mission", "Product", "Status", "Progress", "Source", "Updated"]}>
             {q.data.missions.map((m) => (
               <tr key={m.id} className="hover:bg-raised">
                 <Td>
@@ -59,6 +61,7 @@ export default function MissionsPage() {
                   </Link>
                   {m.error && <div className="mt-0.5 line-clamp-1 text-xs text-red-600 dark:text-red-400">{m.error}</div>}
                 </Td>
+                <Td className={cx("text-xs", m.productId ? "" : "text-faint")}>{m.productId ? <Link href={`/products/${m.productId}`} className="hover:text-accent">{productName(m.productId)}</Link> : productName(null)}</Td>
                 <Td>
                   <StatusBadge status={m.status} />
                 </Td>

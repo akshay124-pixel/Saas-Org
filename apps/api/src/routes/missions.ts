@@ -101,7 +101,7 @@ export async function registerMissionRoutes(app: FastifyInstance, { ctx, config 
   app.post("/api/missions", async (req) => {
     const a = requireOrg(req, "member");
     const body = parse(CreateMission, req.body);
-    const m = await createMission(ctx, { organizationId: a.orgId, objective: body.objective, title: body.title, productId: body.productId ?? null, createdByUserId: a.userId, budgetUsd: body.budgetUsd ?? null, priority: body.priority });
+    const m = await createMission(ctx, { organizationId: a.orgId, objective: body.objective, title: body.title, productId: body.productId, createdByUserId: a.userId, budgetUsd: body.budgetUsd ?? null, priority: body.priority });
     return { mission: m };
   });
 

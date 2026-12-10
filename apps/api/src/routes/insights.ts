@@ -182,7 +182,7 @@ export async function registerInsightRoutes(app: FastifyInstance, { ctx }: AppDe
     if (r.status === "converted") throw new HqError("CONFLICT", "Already converted");
     const m = await createMission(ctx, {
       organizationId: a.orgId,
-      productId: r.productId,
+      productId: r.productId ?? undefined,
       title: r.title,
       objective: `${r.title}\n\nRationale: ${r.rationale}\n\nSuggested next action: ${r.suggestedNextAction ?? ""}\n\nEvidence: ${r.evidence.map((e) => `${e.claim}${e.source ? ` (${e.source})` : ""}`).join("; ")}`,
       createdByUserId: a.userId,

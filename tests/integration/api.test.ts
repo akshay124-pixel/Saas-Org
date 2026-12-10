@@ -155,6 +155,25 @@ describe("authentication & sessions", () => {
     expect(res.statusCode).toBe(403);
   });
 
+  it("links missions from chat and the manual form to the product they concern", async () => {
+    const mk = async (name: string) => (await app.inject({ method: "POST", url: "/api/products", headers: as(founder), payload: { name } })).json().product.id as string;
+    const orion = await mk("Orion Board");
+    await mk("Vega Notes");
+    const launch = (payload: Record<string, unknown>) => app.inject({ method: "POST", url: "/api/missions", headers: as(founder), payload });
+    // Chat "Create this mission" and the form's auto-detect omit productId.
+    const chat = await launch({ title: "Orion Board deploy check", objective: "Report the latest deployment status and commit." });
+    expect(chat.statusCode).toBe(200);
+    expect(chat.json().mission.productId).toBe(orion);
+    const ambiguous = await launch({ objective: "Fix the failing Vercel production build." });
+    expect(ambiguous.statusCode).toBe(400);
+    expect(ambiguous.json().error.details).toMatchObject({ reason: "PRODUCT_REQUIRED", candidates: expect.arrayContaining([{ id: orion, name: "Orion Board" }]) });
+    // The founder picks a product, or explicitly picks organization-wide.
+    expect((await launch({ objective: "Fix the failing Vercel production build.", productId: orion })).json().mission.productId).toBe(orion);
+    expect((await launch({ objective: "Fix the failing Vercel production build.", productId: null })).json().mission.productId).toBeNull();
+    const list = (await app.inject({ method: "GET", url: `/api/missions?productId=${orion}`, headers: as(founder) })).json().missions as { id: string }[];
+    expect(list.map((m) => m.id)).toContain(chat.json().mission.id);
+  });
+
   it("locks the account after repeated failed logins", async () => {
     const email = `lock-${Date.now()}@example.test`;
     await h.ctx.db.insert(users).values({ email, name: "L", passwordHash: await hashPassword(PASSWORD) });

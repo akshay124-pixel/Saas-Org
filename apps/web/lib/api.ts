@@ -13,9 +13,16 @@ export class ApiError extends Error {
     public code: string,
     message: string,
     public issues?: { path: string; message: string }[],
+    public details?: Record<string, unknown>,
   ) {
     super(message);
   }
+}
+
+/** Products the API asks the founder to choose between before it creates a product-specific mission. */
+export function productCandidates(err: unknown): { id: string; name: string }[] {
+  if (!(err instanceof ApiError) || err.details?.reason !== "PRODUCT_REQUIRED") return [];
+  return Array.isArray(err.details.candidates) ? (err.details.candidates as { id: string; name: string }[]) : [];
 }
 
 async function ensureCsrf() {
@@ -43,7 +50,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
     if (res.status === 401 && typeof window !== "undefined" && !location.pathname.startsWith("/login") && !location.pathname.startsWith("/setup")) {
       location.href = "/login";
     }
-    throw new ApiError(res.status, e.code ?? "ERROR", e.message ?? `Request failed (${res.status})`, e.issues);
+    throw new ApiError(res.status, e.code ?? "ERROR", e.message ?? `Request failed (${res.status})`, e.issues, e.details);
   }
   return json as T;
 }

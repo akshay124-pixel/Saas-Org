@@ -192,7 +192,7 @@ export function buildAssistantPrompt(i: AssistantPromptInput): string {
     `## Current organization state (from the database)\n${i.orgSnapshot}`,
     i.history.length ? `## Conversation so far\n${i.history.map((h) => `${h.role}: ${h.text}`).join("\n")}` : "",
     `## Founder says\n${i.question}`,
-    `Decide: answer directly from the state above (intent "answer"), ask a clarifying question (intent "clarify"), or — when the founder asks the organization to do work — propose a mission (intent "create_mission") with a concise title and a precise objective. Never claim work was done unless the state above shows it.`,
+    `Decide: answer directly from the state above (intent "answer"), ask a clarifying question (intent "clarify"), or — when the founder asks the organization to do work — propose a mission (intent "create_mission") with a concise title and a precise objective. When the work concerns a registered product, begin the objective with "[Product: <exact product name>]"; if it is unclear which product, ask (intent "clarify"). Never claim work was done unless the state above shows it.`,
   ]
     .filter(Boolean)
     .join("\n\n");

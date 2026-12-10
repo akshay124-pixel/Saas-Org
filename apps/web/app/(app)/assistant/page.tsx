@@ -6,7 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import { Button, Card, cx, ErrorBox, Loading, Notice, PageHeader, Textarea } from "@/components/ui";
-import { api, post } from "@/lib/api";
+import { api, post, productCandidates } from "@/lib/api";
 import { ago } from "@/lib/format";
 import type { Mission } from "@/lib/types";
 
@@ -34,7 +34,8 @@ function Assistant() {
     },
   });
   const launch = useMutation({
-    mutationFn: (p: { title?: string; objective?: string }) => post<{ mission: Mission }>("/api/missions", { title: p.title, objective: p.objective }),
+    // productId omitted: the API links the registered product the objective concerns, or asks.
+    mutationFn: (p: { title?: string; objective?: string; productId?: string }) => post<{ mission: Mission }>("/api/missions", { title: p.title, objective: p.objective, productId: p.productId }),
     onSuccess: (r) => router.push(`/missions/${r.mission.id}`),
   });
   // Block body is required: modern browsers return a Promise from scrollIntoView, and an
@@ -90,6 +91,13 @@ function Assistant() {
         {d?.lastError && !d.pending && <Notice tone="amber">Last reply failed: {d.lastError.message ?? "unknown error"}</Notice>}
         {ask.error && <ErrorBox error={ask.error} />}
         {launch.error && <ErrorBox error={launch.error} />}
+        {productCandidates(launch.error).length > 0 && launch.variables && (
+          <div className="flex flex-wrap gap-2">
+            {productCandidates(launch.error).map((p) => (
+              <Button key={p.id} size="sm" onClick={() => launch.mutate({ ...launch.variables!, productId: p.id })}>Launch for {p.name}</Button>
+            ))}
+          </div>
+        )}
         <div ref={end} />
       </div>
       <div className="sticky bottom-0 mt-4 bg-bg pt-2 pb-2">
