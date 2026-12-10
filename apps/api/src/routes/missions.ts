@@ -28,7 +28,7 @@ import {
   resumeMission,
   retryTask,
 } from "@hq/orchestration";
-import { HqError, QaTestFile, friendlyExecutionError, jsonSchemaFor, type OutputSchemaKey } from "@hq/shared";
+import { HqError, QaTestFile, jsonSchemaFor, latestAssistantError, type OutputSchemaKey } from "@hq/shared";
 import type { AppDeps } from "../app";
 import { requireOrg } from "../auth";
 import { IdParam, parse } from "../util";
@@ -373,11 +373,12 @@ export async function registerMissionRoutes(app: FastifyInstance, { ctx, config 
       .select({ id: agentExecutions.id, status: agentExecutions.status })
       .from(agentExecutions)
       .where(and(eq(agentExecutions.organizationId, a.orgId), eq(agentExecutions.purpose, "assistant"), inArray(agentExecutions.status, ["queued", "running"])));
-    const failed = await ctx.db
-      .select({ id: agentExecutions.id, error: agentExecutions.error, finishedAt: agentExecutions.finishedAt })
+    // Most recent assistant requests in this conversation, newest first; only the latest decides lastError.
+    const recent = await ctx.db
+      .select({ status: agentExecutions.status, error: agentExecutions.error, queuedAt: agentExecutions.queuedAt })
       .from(agentExecutions)
-      .where(and(eq(agentExecutions.organizationId, a.orgId), eq(agentExecutions.purpose, "assistant"), inArray(agentExecutions.status, ["failed", "timed_out"])))
-      .orderBy(desc(agentExecutions.finishedAt))
+      .where(and(eq(agentExecutions.organizationId, a.orgId), eq(agentExecutions.purpose, "assistant"), sql`${agentExecutions.input}->>'assistantConversationId' = ${conv.id}`))
+      .orderBy(desc(agentExecutions.queuedAt), desc(agentExecutions.id))
       .limit(1);
     const outputs = await ctx.db
       .select({ id: agentExecutions.id, output: agentExecutions.output })
@@ -390,7 +391,7 @@ export async function registerMissionRoutes(app: FastifyInstance, { ctx, config 
         return { ...m, proposal: out?.intent === "create_mission" ? { title: out.missionTitle, objective: out.missionObjective } : null };
       }),
       pending: pending.length > 0,
-      lastError: failed[0]?.error ? { code: failed[0].error.code, message: friendlyExecutionError(failed[0].error.code) } : null,
+      lastError: latestAssistantError(recent),
     };
   });
 

@@ -74,3 +74,17 @@ export function friendlyExecutionError(code: string | undefined): string {
       return "The assistant could not complete your request. Please try again.";
   }
 }
+
+/**
+ * The assistant error to show founders: only when the most recent request (by queue time) ended in
+ * failure or timeout. A later success, a pending/running retry or a cancellation supersedes older failures.
+ */
+export function latestAssistantError(
+  executions: { status: string; error: { code?: string } | null; queuedAt: Date | string }[],
+): { code: string | undefined; message: string } | null {
+  let latest: (typeof executions)[number] | undefined;
+  for (const e of executions) if (!latest || new Date(e.queuedAt).getTime() > new Date(latest.queuedAt).getTime()) latest = e;
+  if (!latest || (latest.status !== "failed" && latest.status !== "timed_out")) return null;
+  const code = latest.error?.code ?? (latest.status === "timed_out" ? "TIMEOUT" : undefined);
+  return { code, message: friendlyExecutionError(code) };
+}
