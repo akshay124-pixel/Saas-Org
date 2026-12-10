@@ -1,3 +1,4 @@
+import { resourceTools } from "./resource-tools";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -90,13 +91,26 @@ export const codexAdapter: ProviderAdapter = {
       "--skip-git-repo-check",
       "-c",
       'approval_policy="never"',
+      "-c",
+      'web_search="disabled"',
       "-s",
       sandbox,
       "--output-schema",
       schemaFile,
       "-C",
-      req.cwd ?? tmp,
+      req.tools.workspaceWrite ? req.cwd ?? tmp : tmp,
     ];
+    if (!req.tools.workspaceWrite) {
+      args.push("--disable", "shell_tool", "--disable", "unified_exec");
+      const server = await resourceTools(req, tmp);
+      if (server.names.length) {
+        args.push("-c", `mcp_servers.hq_resources.command=${JSON.stringify(server.command)}`,
+          "-c", `mcp_servers.hq_resources.args=${JSON.stringify(server.args)}`,
+          "-c", "mcp_servers.hq_resources.required=true",
+          "-c", `mcp_servers.hq_resources.enabled_tools=${JSON.stringify(server.names)}`);
+        for (const name of server.names) args.push("-c", `mcp_servers.hq_resources.tools.${name}.approval_mode="approve"`);
+      }
+    }
     if (req.model) args.push("-m", req.model);
     args.push("-");
 
@@ -112,7 +126,7 @@ export const codexAdapter: ProviderAdapter = {
       const res = await runProcess({
         command: launch.command,
         args,
-        cwd: req.cwd ?? tmp,
+        cwd: req.tools.workspaceWrite ? req.cwd ?? tmp : tmp,
         // Codex has no separate system prompt flag; prepend ours.
         stdin: `${req.systemPrompt}\n\n---\n\n${req.prompt}`,
         env: childEnv(),
@@ -131,6 +145,10 @@ export const codexAdapter: ProviderAdapter = {
           } else if (ev.type === "item.completed" || ev.type === "item.started") {
             const item = ev.item ?? {};
             if (ev.type === "item.completed" && item.type === "agent_message") lastMessage = item.text ?? "";
+            if (item.type === "mcp_tool_call" && ev.type === "item.started") {
+              toolCalls++;
+              req.onEvent({ type: "tool_use", tool: String(item.tool), input: item.arguments ?? {} });
+            }
             if (item.type === "command_execution") {
               if (ev.type === "item.started") {
                 toolCalls++;

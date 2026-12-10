@@ -1,3 +1,5 @@
+import { access, realpath } from "node:fs/promises";
+import path from "node:path";
 import { and, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { buildPlanningPrompt, buildReviewPrompt, buildSystemPrompt, buildTaskPrompt, getTemplate, type ReasoningTier, type UntrustedBlock } from "@hq/agent-runtime";
 import {
@@ -5,6 +7,9 @@ import {
   agents,
   conversations,
   departments,
+  deployments,
+  productIntegrations,
+  products,
   missions,
   organizations,
   findOrganizationProduct,
@@ -58,7 +63,16 @@ export async function createMission(
   const mission = await ctx.db.transaction(async (tx) => {
     const [org] = await tx.select().from(organizations).where(eq(organizations.id, input.organizationId)).limit(1);
     if (!org) throw new Error("Organization not found");
-    if (input.productId && !await findOrganizationProduct(tx, input.organizationId, input.productId)) {
+    let productId = input.productId ?? null;
+    if (!productId) {
+      const label = /^\[Product: ([^\]]+)\]/i.exec(input.objective)?.[1];
+      if (label) {
+        const matches = await tx.select({ id: products.id }).from(products).where(and(eq(products.organizationId, input.organizationId), eq(products.name, label))).limit(2);
+        if (matches.length !== 1) throw new HqError("BAD_REQUEST", "Select the product for this mission");
+        productId = matches[0]!.id;
+      }
+    }
+    if (productId && !await findOrganizationProduct(tx, input.organizationId, productId)) {
       throw new HqError("BAD_REQUEST", "Product not found");
     }
     const [m] = await tx
@@ -67,7 +81,7 @@ export async function createMission(
         organizationId: input.organizationId,
         objective: input.objective.trim(),
         title: input.title?.trim() || input.objective.trim().slice(0, 80),
-        productId: input.productId ?? null,
+        productId,
         createdByUserId: input.createdByUserId ?? null,
         source: input.source ?? "founder",
         budgetUsd: input.budgetUsd != null ? String(input.budgetUsd) : null,
@@ -137,12 +151,49 @@ export async function tickMission(ctx: HqContext, missionId: string): Promise<vo
     }
     let [m] = await tx.select().from(missions).where(eq(missions.id, missionId)).limit(1);
     if (!m) return;
+    if (!m.productId) {
+      // Older launch paths sometimes omitted the FK. Use only explicit same-tenant
+      // evidence: the saved launch ID or the structured product prefix.
+      const label = /^\[Product: ([^\]]+)\]/i.exec(m.objective)?.[1] ?? null;
+      const candidates = await tx.select({ id: products.id }).from(products).where(and(eq(products.organizationId, m.organizationId),
+        sql`(${products.name} = ${label} or exists (select 1 from jsonb_each(${products.onboarding}) s
+          where s.key like 'mission_%' and s.value->>'detail' = ${m.id}))`)).limit(2);
+      if (candidates.length === 1) {
+        const [linked] = await tx.update(missions).set({ productId: candidates[0]!.id }).where(and(eq(missions.id, m.id), isNull(missions.productId))).returning();
+        if (linked) m = linked;
+      }
+    }
     const status = m.status as MissionStatus;
-    if (TERMINAL_MISSION.has(status) || status === "PAUSED" || status === "AWAITING_APPROVAL" || status === "BLOCKED" || status === "AWAITING_RELEASE_APPROVAL") return;
+    if (TERMINAL_MISSION.has(status) || status === "PAUSED" || status === "AWAITING_APPROVAL" || status === "AWAITING_RELEASE_APPROVAL") return;
 
     const [org] = await tx.select().from(organizations).where(eq(organizations.id, m.organizationId)).limit(1);
     if (!org || org.killSwitchEngaged) return;
 
+    if (status === "BLOCKED") {
+      if (m.resumeStatus === "EXECUTING" && m.error?.startsWith("Waiting for ")) {
+        const due = await countOf(tx, sql`select count(*)::int as n from tasks where mission_id = ${m.id} and status = 'ready' and (next_attempt_at is null or next_attempt_at <= now())`);
+        if (!due) return;
+        m = await setMissionStatus(ctx, tx, m, "EXECUTING", { resumeStatus: null, error: null });
+      } else if (m.productId && m.error?.endsWith("task(s) failed or blocked")) {
+        const product = await productContext(tx, m.organizationId, m.productId);
+        if (!product || !await readableSnapshot(ctx, product)) return;
+        // Older executions could silently lose the requested read grant. Retry
+        // only recorded access blockers once, leaving completed work intact.
+        const revived = await tx.execute(sql`
+          update tasks t set status = 'ready', last_error = null, next_attempt_at = null,
+            input = t.input || '{"retriedSourceAccess":true}'::jsonb, updated_at = now()
+          where t.mission_id = ${m.id} and t.status = 'blocked' and not (t.input ? 'retriedSourceAccess')
+            and t.last_error ~* '(repository|source code|checkout|workspace)'
+            and t.last_error ~* '(access|permission|unavailable|missing|read)'
+            and exists (select 1 from agents a where a.id = t.assigned_agent_id and a.organization_id = ${m.organizationId} and a.tool_allowlist ? 'repo.read')
+            and not exists (select 1 from agent_executions e where e.task_id = t.id and e.status in ('queued','running','waiting_input'))
+            and (select e.input->>'resourceProtocol' is null from agent_executions e where e.task_id = t.id order by e.queued_at desc limit 1)
+          returning t.id`) as unknown as { id: string }[];
+        if (!revived.length) return;
+        await tx.update(tasks).set({ status: "pending", lastError: null }).where(and(eq(tasks.missionId, m.id), eq(tasks.status, "blocked"), eq(tasks.lastError, "A dependency failed or was cancelled")));
+        m = await setMissionStatus(ctx, tx, m, "EXECUTING", { error: null }, "repository access restored");
+      } else return;
+    }
     if (status === "DRAFT" || status === "RETRYING") {
       m = await setMissionStatus(ctx, tx, m, "PLANNING");
     }
@@ -217,7 +268,11 @@ async function ensurePlanningExecution(ctx: HqContext, tx: DbOrTx, m: Mission): 
     .leftJoin(departments, eq(departments.id, agents.departmentId))
     .where(eq(agents.organizationId, m.organizationId));
   const product = await productContext(tx, m.organizationId, m.productId);
-  const knowledge = await knowledgeBlocks(tx, m.organizationId, m.objective, m.productId);
+  if (m.productId && (!product || !await departmentCanAccess(tx, cos, product.product))) {
+    await setMissionStatus(ctx, tx, m, "BLOCKED", { error: "Product unavailable to the planning department" });
+    return {};
+  }
+  const knowledge = cos.toolAllowlist.includes("knowledge.read") ? await knowledgeBlocks(tx, m, m.objective) : [];
   const prompt = buildPlanningPrompt({
     objective: m.objective,
     roster: dedupeRoster(roster).map((r) => ({
@@ -308,6 +363,15 @@ async function advanceExecution(ctx: HqContext, tx: DbOrTx, m: Mission, org: typ
     if (r.retryInMs) retickInMs = retickInMs === null ? r.retryInMs : Math.min(retickInMs, r.retryInMs);
   }
 
+  // Resource waits have no running execution. Persist the reason and let the
+  // scheduler recheck when the earliest backoff expires.
+  const waiting = await tx.select({ status: tasks.status, reason: tasks.lastError }).from(tasks).where(eq(tasks.missionId, m.id));
+  const runnable = waiting.filter((t) => !["pending", "completed", "skipped", "blocked", "failed", "cancelled"].includes(t.status));
+  if (runnable.length && runnable.every((t) => t.status === "ready" && t.reason?.startsWith("Waiting for "))) {
+    await setMissionStatus(ctx, tx, m, "BLOCKED", { resumeStatus: "EXECUTING", error: runnable[0]!.reason });
+    return { enqueue, retickInMs };
+  }
+
   // Phase completion.
   const fresh = await tx.select({ id: tasks.id, status: tasks.status, title: tasks.title, lastError: tasks.lastError }).from(tasks).where(eq(tasks.missionId, m.id));
   const active = fresh.filter((t) => ["pending", "ready", "queued", "running", "waiting_input", "waiting_approval"].includes(t.status));
@@ -347,7 +411,7 @@ async function dispatchTask(
   }
   let agent: Agent | null = null;
   if (t.assignedAgentId) {
-    const [a] = await tx.select().from(agents).where(eq(agents.id, t.assignedAgentId)).limit(1);
+    const [a] = await tx.select().from(agents).where(and(eq(agents.id, t.assignedAgentId), eq(agents.organizationId, m.organizationId))).limit(1);
     agent = a && a.status === "available" ? a : null;
   }
   if (!agent && t.requiredRole) agent = await findAgentByTemplate(tx, m.organizationId, t.requiredRole);
@@ -372,6 +436,10 @@ async function dispatchTask(
   }
 
   const product = await productContext(tx, m.organizationId, m.productId);
+  if (m.productId && (!product || !await departmentCanAccess(tx, agent, product.product))) {
+    await tx.update(tasks).set({ status: "blocked", lastError: "Product unavailable to the assigned department", updatedAt: new Date() }).where(eq(tasks.id, t.id));
+    return {};
+  }
   const upstream: UntrustedBlock[] = allTasks
     .filter((x) => depIds.includes(x.id) && x.status === "completed")
     .map((x) => ({
@@ -379,14 +447,40 @@ async function dispatchTask(
       source: `task:${x.planKey}`,
       content: summarizeOutput(x.output),
     }));
-  const knowledge = await knowledgeBlocks(tx, m.organizationId, `${t.title} ${t.description}`.slice(0, 300), m.productId);
+  const knowledge = agent.toolAllowlist.includes("knowledge.read") ? await knowledgeBlocks(tx, m, `${t.title} ${t.description}`.slice(0, 300)) : [];
+  let vercelSnapshot: string | undefined;
+  if (product && agent.toolAllowlist.includes("integration.read")) {
+    const vercel = product.integrations.find((i) => i.kind === "vercel" && i.status === "connected");
+    if (vercel) {
+      const recent = await tx.select({ id: deployments.externalId, state: deployments.state, target: deployments.environment, url: deployments.url, commit: deployments.commitSha, syncedAt: deployments.syncedAt }).from(deployments)
+        .where(and(eq(deployments.organizationId, m.organizationId), eq(deployments.productId, product.product.id), eq(deployments.provider, "vercel"))).orderBy(desc(deployments.createdAtProvider)).limit(5);
+      vercelSnapshot = JSON.stringify({ projectId: vercel.config.projectId, project: vercel.config.projectName, framework: vercel.config.framework, deployments: recent, build: vercel.healthDetail?.build });
+      knowledge.push({ label: "Vercel deployment snapshot", source: `vercel:${vercel.config.projectId}`, content: vercelSnapshot });
+    }
+  }
   const tools = toolGrantsFor(t, agent, product);
+  if (agent.toolAllowlist.includes("repo.read") && product?.integrations.some((i) => i.kind === "github") && (!product.localPath || await readableSnapshot(ctx, product) !== product.localPath)) {
+    await deferTask(tx, t.id, "Waiting for a readable repository snapshot on the worker");
+    return { retryInMs: 60_000 };
+  }
+  if (tools.webAccess && agent.toolAllowlist.includes("knowledge.read")) {
+    const cached = await tx.execute(sql`
+      select id, left(content, 8000) as content from knowledge_documents
+      where organization_id = ${m.organizationId} and product_id is not distinct from ${m.productId}::uuid
+        and category = 'web-research' and metadata->>'query' = ${researchQuery(t)}
+        and status = 'active' and min_role in ('viewer','member') and expires_at > now()
+      order by created_at desc limit 1`) as unknown as { id: string; content: string }[];
+    if (cached[0]) {
+      tools.webAccess = false;
+      knowledge.push({ label: "Cached web research with sources", source: `knowledge:${cached[0].id}`, content: cached[0].content });
+    }
+  }
   const prompt = buildTaskPrompt({
     missionTitle: m.title,
     missionObjective: m.objective,
     task: { title: t.title, description: t.description, kind: t.kind, acceptanceCriteria: t.acceptanceCriteria },
     product: product?.ctx ?? null,
-    workspaceNote: tools.workspaceRead && product?.localPath ? `You are running inside a read-only checkout of ${product.ctx.repository}. Cite files as path:line.` : null,
+    workspaceNote: tools.workspaceRead && product?.localPath ? `The repository tools provide a read-only checkout of ${product.ctx.repository}. Cite files as path:line.` : null,
     reviewFeedback: (t.input as { reviewFeedback?: string }).reviewFeedback ?? null,
     upstream,
     knowledge,
@@ -404,14 +498,42 @@ async function dispatchTask(
     taskId: t.id,
     attempt,
     cwd: tools.workspaceRead ? (product?.localPath ?? null) : null,
-    extraInput: t.kind === "implementation" && product?.repo ? {
-      repositoryId: product.repo.id, baseCommit: product.repo.analysis?.commit,
-    } : undefined,
+    extraInput: {
+      vercelSnapshot,
+      resourceProtocol: 1,
+      ...(tools.workspaceRead && product?.repo ? { repositoryId: product.repo.id, baseCommit: product.repo.analysis?.commit } : {}),
+      resources: { productId: m.productId, memory: knowledge.filter((block) => !block.source.startsWith("vercel:")).length, vercel: knowledge.some((block) => block.source.startsWith("vercel:")), web: tools.webAccess, commit: tools.workspaceRead ? product?.repo?.analysis?.commit : null },
+    },
   });
   if (r.executionId) {
-    await tx.update(tasks).set({ status: "queued", attempt, updatedAt: new Date(), startedAt: t.startedAt ?? new Date() }).where(eq(tasks.id, t.id));
+    await tx.update(tasks).set({ status: "queued", lastError: null, attempt, updatedAt: new Date(), startedAt: t.startedAt ?? new Date() }).where(eq(tasks.id, t.id));
   }
+  if (r.retryInMs && !r.executionId) await deferTask(tx, t.id, "Waiting for an eligible provider with the required resource access", r.retryInMs);
   return r;
+}
+
+async function deferTask(tx: DbOrTx, taskId: string, reason: string, delay = 60_000) {
+  await tx.update(tasks).set({ lastError: reason, nextAttemptAt: new Date(Date.now() + delay), updatedAt: new Date() }).where(eq(tasks.id, taskId));
+}
+
+export async function departmentCanAccess(tx: DbOrTx, agent: Agent, product: typeof products.$inferSelect) {
+  if (agent.organizationId !== product.organizationId) return false;
+  if (!product.assignedDepartmentKeys.length) return true;
+  if (!agent.departmentId) return false;
+  const [department] = await tx.select({ key: departments.key }).from(departments).where(and(eq(departments.id, agent.departmentId), eq(departments.organizationId, product.organizationId))).limit(1);
+  return Boolean(department && product.assignedDepartmentKeys.includes(department.key));
+}
+
+export async function readableSnapshot(ctx: HqContext, product: NonNullable<Awaited<ReturnType<typeof productContext>>>, pinnedCommit = product.repo?.analysis?.commit) {
+  if (!product.repo || typeof pinnedCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pinnedCommit)) return null;
+  const snapshot = path.resolve(ctx.config.workspacesDir, "snapshots", product.repo.id, pinnedCommit);
+  try {
+    if (await realpath(snapshot) !== snapshot) return null;
+    await access(path.join(snapshot, ".git", "HEAD"));
+    return snapshot;
+  } catch {
+    return null;
+  }
 }
 
 export function summarizeOutput(output: unknown, max = 12_000): string {
@@ -423,6 +545,10 @@ export function summarizeOutput(output: unknown, max = 12_000): string {
   return s.length > max ? `${s.slice(0, max)}\n…[truncated]` : s;
 }
 
+export function researchQuery(task: Pick<Task, "title" | "description" | "acceptanceCriteria">) {
+  return [task.title, task.description, ...task.acceptanceCriteria].join(" ").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
 function toolGrantsFor(t: Task, agent: Agent, product: Awaited<ReturnType<typeof productContext>>): ToolGrants {
   const allowed = new Set(agent.toolAllowlist);
   const canWeb = allowed.has("web.read") || allowed.has("research.web");
@@ -432,7 +558,7 @@ function toolGrantsFor(t: Task, agent: Agent, product: Awaited<ReturnType<typeof
     // Writing requires the isolated worktree flow (engineering workflow); never for analysis.
     workspaceWrite: false,
     runCommands: [],
-    webAccess: canWeb && ["research", "analysis", "design", "review", "report", "planning", "test"].includes(t.kind),
+    webAccess: canWeb && t.kind === "research" && (!canRepo || /\b(competitor|market|industry|external|public web|pricing benchmark)\b/i.test(`${t.title} ${t.description}`)),
   };
 }
 
@@ -452,6 +578,11 @@ async function ensureReviewExecution(ctx: HqContext, tx: DbOrTx, m: Mission): Pr
   const reviewer = (await findAgentByTemplate(tx, m.organizationId, "chief-of-staff")) ?? (await findAgentByTemplate(tx, m.organizationId, "cto"));
   if (!reviewer) {
     await setMissionStatus(ctx, tx, m, "BLOCKED", { error: "No reviewer agent available" }, "no reviewer");
+    return {};
+  }
+  const product = await productContext(tx, m.organizationId, m.productId);
+  if (m.productId && (!product || !await departmentCanAccess(tx, reviewer, product.product))) {
+    await setMissionStatus(ctx, tx, m, "BLOCKED", { error: "Product unavailable to the review department" });
     return {};
   }
   const ts = await tx.select().from(tasks).where(eq(tasks.missionId, m.id)).orderBy(tasks.createdAt);
@@ -552,7 +683,7 @@ export async function createExecution(ctx: HqContext, tx: DbOrTx, i: CreateExecu
     workspaceRead: i.tools.workspaceRead && (ctx.providers.get(route.providerKey)?.capabilities.workspaceRead ?? false),
     webAccess: i.tools.webAccess && (ctx.providers.get(route.providerKey)?.capabilities.webAccess ?? false),
   };
-  const accessNote = `\n\n## Your access in this execution\n- Repository/workspace read: ${tools.workspaceRead ? "yes" : "no"}\n- Web (search + GET public pages): ${tools.webAccess ? "yes" : "no"}\n- File writes / commands: no\nIf the task needs access you do not have, report it as a blocker instead of guessing.`;
+  const accessNote = `\n\n## Your access in this execution\n- Repository/workspace read: ${tools.workspaceRead ? "yes" : "no"}\n- Web (search + GET public pages): ${tools.webAccess ? "yes" : "no"}\n- File writes: no. ${tools.workspaceRead ? "Use the authorized list_files and read_file tools to inspect tracked files and cite numbered lines. Use local repository tools for source questions." : "No repository access."}\nIf the task needs access you do not have, report it as a blocker instead of guessing.`;
 
   const [row] = await tx
     .insert(agentExecutions)
@@ -611,12 +742,13 @@ export async function productContext(tx: DbOrTx, organizationId: string, product
   if (!productId) return null;
   const p = await findOrganizationProduct(tx, organizationId, productId);
   if (!p) return null;
-  const [repo] = await tx.select().from(repositories).where(and(eq(repositories.organizationId, organizationId), eq(repositories.productId, productId))).orderBy(desc(repositories.createdAt)).limit(1);
-  const localPath = (repo?.analysis as { localPath?: string } | null)?.localPath ?? null;
+  const integrations = await tx.select().from(productIntegrations).where(and(eq(productIntegrations.organizationId, organizationId), eq(productIntegrations.productId, productId), inArray(productIntegrations.status, ["connected", "error"])));
+  const github = integrations.find((i) => i.kind === "github" && i.status === "connected");
+  const [owner, name] = String(github?.config.repository ?? "").split("/");
+  const [repo] = owner && name ? await tx.select().from(repositories).where(and(eq(repositories.organizationId, organizationId), eq(repositories.productId, productId), eq(repositories.owner, owner), eq(repositories.name, name))).limit(1) : [];
+  const localPath = typeof repo?.analysis?.localPath === "string" ? repo.analysis.localPath : null;
   return {
-    product: p,
-    repo: repo ?? null,
-    localPath,
+    product: p, integrations, repo: repo ?? null, localPath,
     ctx: {
       name: p.name,
       description: p.description,
@@ -628,13 +760,16 @@ export async function productContext(tx: DbOrTx, organizationId: string, product
   };
 }
 
-async function knowledgeBlocks(tx: DbOrTx, orgId: string, query: string, productId: string | null): Promise<UntrustedBlock[]> {
-  try {
-    const hits = await searchKnowledge(tx, { organizationId: orgId, query, role: "member", productId, limit: 5 });
-    return hits.map((h) => ({ label: `${h.title}${h.heading ? ` › ${h.heading}` : ""} [${h.trustLevel}]`, source: h.sourceUri ?? `knowledge:${h.documentId}`, content: h.content }));
-  } catch {
-    return [];
-  }
+async function knowledgeBlocks(tx: DbOrTx, m: Mission, query: string): Promise<UntrustedBlock[]> {
+  const hits = await searchKnowledge(tx, { organizationId: m.organizationId, query, matchAnyTerm: true, role: "member", productId: m.productId, limit: 5 });
+  const blocks = hits.map((h) => ({ label: h.title, source: h.sourceUri ?? `knowledge:${h.documentId}`, content: h.content }));
+  const prior = await tx.execute(sql`
+    select a.id, a.title, left(a.content, 4000) as content from artifacts a
+    join missions m on m.id = a.mission_id and m.organization_id = a.organization_id
+    where m.organization_id = ${m.organizationId} and m.product_id is not distinct from ${m.productId}::uuid
+      and m.id <> ${m.id} and m.status = 'COMPLETED' and a.content is not null and a.kind in ('report','findings','test_report','document')
+    order by (a.task_id is null and a.kind = 'report') desc, a.created_at desc limit 3`) as unknown as { id: string; title: string; content: string }[];
+  return [...blocks, ...prior.map((a) => ({ label: a.title, source: `artifact:${a.id}`, content: a.content }))];
 }
 
 /* ------------------------------------------------------------------ */
@@ -660,6 +795,7 @@ export async function pauseMission(ctx: HqContext, missionId: string, orgId: str
 
 export async function resumeMission(ctx: HqContext, missionId: string, orgId: string, userId: string) {
   await ctx.db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${missionId}))`);
     const [m] = await tx.select().from(missions).where(and(eq(missions.id, missionId), eq(missions.organizationId, orgId))).limit(1);
     if (!m) throw new Error("Mission not found");
     if (m.status !== "PAUSED" && m.status !== "BLOCKED") throw new Error(`Cannot resume a ${m.status} mission`);
@@ -669,7 +805,7 @@ export async function resumeMission(ctx: HqContext, missionId: string, orgId: st
     await tx
       .update(tasks)
       .set({ status: "ready", nextAttemptAt: null, updatedAt: new Date() })
-      .where(and(eq(tasks.missionId, missionId), inArray(tasks.status, ["queued", "running"])));
+      .where(and(eq(tasks.missionId, missionId), inArray(tasks.status, ["queued", "running"]), sql`not exists (select 1 from agent_executions e where e.task_id = ${tasks.id} and e.status in ('queued','running','waiting_input'))`));
     await setMissionStatus(ctx, tx, m, to, { resumeStatus: null, error: null }, "resumed by founder");
     await appendAudit(tx, { organizationId: orgId, actorType: "user", actorId: userId, action: "mission.resume", targetType: "mission", targetId: missionId });
   });
@@ -738,7 +874,10 @@ export async function missionsNeedingTick(db: DbOrTx): Promise<string[]> {
   // re-evaluated (e.g. a dependent task still pending after its dependencies completed).
   const quiescent = (await db.execute(sql`
     select m.id from missions m
-    where m.status = 'EXECUTING'
+    where (m.status = 'EXECUTING' or (m.status = 'BLOCKED' and (
+        (m.resume_status = 'EXECUTING' and m.error like 'Waiting for %' and exists (select 1 from tasks t where t.mission_id=m.id and t.status='ready' and t.next_attempt_at <= now()))
+        or (m.error like '%task(s) failed or blocked' and exists (select 1 from tasks t where t.mission_id=m.id and t.status='blocked' and not (t.input ? 'retriedSourceAccess') and t.last_error ~* '(repository|checkout|source code|workspace)'))
+      )))
       and not exists (select 1 from agent_executions e where e.mission_id = m.id and e.status in ('queued','running','waiting_input'))
     limit 200`)) as unknown as { id: string }[];
   return [...new Set([...rows.map((r) => r.id), ...quiescent.map((r) => r.id)])];

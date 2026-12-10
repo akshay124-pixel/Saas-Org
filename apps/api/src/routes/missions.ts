@@ -117,6 +117,7 @@ export async function registerMissionRoutes(app: FastifyInstance, { ctx, config 
         id: agentExecutions.id,
         agentId: agentExecutions.agentId,
         taskId: agentExecutions.taskId,
+        resources: sql`${agentExecutions.input}->'resources'`,
         purpose: agentExecutions.purpose,
         status: agentExecutions.status,
         providerKey: agentExecutions.providerKey,

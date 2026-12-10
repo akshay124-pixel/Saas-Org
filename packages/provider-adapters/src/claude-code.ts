@@ -1,3 +1,4 @@
+import { resourceTools } from "./resource-tools";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -116,7 +117,14 @@ export const claudeCodeAdapter: ProviderAdapter = {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "hq-claude-"));
     const sysFile = path.join(tmp, "system.md");
     await writeFile(sysFile, req.systemPrompt, "utf8");
-    const cwd = req.cwd ?? tmp;
+    const useReader = req.tools.workspaceRead && !req.tools.workspaceWrite && Boolean(req.cwd);
+    const cwd = req.tools.workspaceWrite ? req.cwd ?? tmp : tmp;
+    const args = buildClaudeArgs(useReader ? { ...req, tools: { ...req.tools, workspaceRead: false } } : req, sysFile);
+    const server = await resourceTools(req, tmp);
+    if (server.names.length) {
+      args[args.indexOf("--mcp-config") + 1] = JSON.stringify({ mcpServers: { hq_resources: { command: server.command, args: server.args } } });
+      args.push("--allowedTools", ...server.names.map((name) => `mcp__hq_resources__${name}`));
+    }
 
     let structured: unknown;
     let resultText = "";
@@ -134,7 +142,7 @@ export const claudeCodeAdapter: ProviderAdapter = {
     try {
       const res = await runProcess({
         command: bin,
-        args: buildClaudeArgs(req, sysFile),
+        args,
         cwd,
         stdin: req.prompt,
         env: childEnv(),

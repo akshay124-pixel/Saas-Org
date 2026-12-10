@@ -11,12 +11,11 @@ import {
   GitHubError,
   inspectLiveSite,
   listBranchProtection,
-  listPulls,
-  listWorkflowRuns,
   parseRepoRef,
   SafeFetchError,
   syncCheckout,
   vercelDeployments,
+  vercelBuildLog,
   VercelError,
   vercelFindProject,
 } from "@hq/integrations";
@@ -25,13 +24,14 @@ import { appendAudit, createMission, emitEvent, readCredential, revokeCredential
 import { HqError } from "@hq/shared";
 import type { AppDeps } from "../app";
 import { requireOrg } from "../auth";
+import { fillProductionUrl, refreshIntegration } from "../resource-sync";
 import { IdParam, parse } from "../util";
 
 const ProductBody = z.object({
   name: z.string().trim().min(1).max(80),
   description: z.string().max(4000).nullable().optional(),
   objectives: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
-  liveUrl: z.url().nullable().optional(),
+  liveUrl: z.url({ protocol: /^https?$/ }).nullable().optional(),
   stagingUrl: z.url().nullable().optional(),
   deploymentProvider: z.string().max(40).nullable().optional(),
   documentation: z.array(z.object({ title: z.string().max(120), url: z.url() })).max(30).optional(),
@@ -171,6 +171,8 @@ export async function registerProductRoutes(app: FastifyInstance, { ctx }: AppDe
       await setStep(ctx.db, id, "github", "error", (e as Error).message);
       throw new HqError("BAD_REQUEST", status === 404 ? "Repository not found or the token cannot access it" : status === 401 ? "GitHub rejected the token" : `GitHub error: ${(e as Error).message}`);
     }
+    const [existingRepo] = await ctx.db.select().from(repositories).where(and(eq(repositories.organizationId, a.orgId), eq(repositories.owner, repo.owner), eq(repositories.name, repo.name))).limit(1);
+    if (existingRepo?.productId && existingRepo.productId !== id) throw new HqError("CONFLICT", "This repository is already assigned to another product");
     if (body.token) {
       if (credentialId) await revokeCredential(ctx.db, a.orgId, credentialId);
       credentialId = await storeCredential(ctx.db, ctx.vault, { organizationId: a.orgId, kind: "github_token", label: `GitHub · ${repo.fullName}`, secret: body.token });
@@ -180,7 +182,6 @@ export async function registerProductRoutes(app: FastifyInstance, { ctx }: AppDe
     if (existingInt) await ctx.db.update(productIntegrations).set(values).where(eq(productIntegrations.id, existingInt.id));
     else await ctx.db.insert(productIntegrations).values(values);
 
-    const [existingRepo] = await ctx.db.select().from(repositories).where(and(eq(repositories.organizationId, a.orgId), eq(repositories.owner, repo.owner), eq(repositories.name, repo.name))).limit(1);
     const repoValues = { productId: id, defaultBranch: repo.defaultBranch, url: repo.htmlUrl, isPrivate: repo.private, protectedBranches: [repo.defaultBranch] };
     const [repoRow] = existingRepo
       ? await ctx.db.update(repositories).set(repoValues).where(eq(repositories.id, existingRepo.id)).returning()
@@ -216,7 +217,7 @@ export async function registerProductRoutes(app: FastifyInstance, { ctx }: AppDe
       .where(eq(repositories.id, repoRow!.id));
     const stack = [...p.techStack.filter((s) => !s.evidence.includes(" → ") && !analysis.stack.some((x) => x.name === s.name)), ...analysis.stack];
     await ctx.db.update(products).set({ techStack: stack, updatedAt: new Date() }).where(eq(products.id, id));
-    await setStep(ctx.db, id, "analyze_repo", "done", `${analysis.fileCount} files, ${analysis.stack.length} stack signals, ${analysis.testFileCount} test files${checkout ? `, checkout @ ${checkout.commit.slice(0, 7)}` : `, checkout failed: ${checkoutError}`}`);
+    await setStep(ctx.db, id, "analyze_repo", checkout ? "done" : "warning", `${analysis.fileCount} files, ${analysis.stack.length} stack signals, ${analysis.testFileCount} test files${checkout ? `, checkout @ ${checkout.commit.slice(0, 7)}` : `, checkout failed: ${checkoutError}`}`);
 
     for (const f of analysis.committedEnvFiles) {
       await ctx.db.insert(securityFindings).values({ organizationId: a.orgId, productId: id, title: `Environment file committed to repository: ${f}`, severity: "high", category: "secrets", description: "A .env file is tracked in source control and may contain secrets.", evidence: `${repo.fullName}:${f}`, recommendation: "Remove the file from the repository and its history, rotate any secrets it contained, and add it to .gitignore.", source: "scanner" });
@@ -257,15 +258,19 @@ export async function registerProductRoutes(app: FastifyInstance, { ctx }: AppDe
       if (credentialId) await revokeCredential(ctx.db, a.orgId, credentialId);
       credentialId = await storeCredential(ctx.db, ctx.vault, { organizationId: a.orgId, kind: "vercel_token", label: `Vercel · ${project.name}`, secret: body.token });
     }
-    const values = { organizationId: a.orgId, productId: id, kind: "vercel", status: "connected" as const, credentialId, config: { projectId: project.id, projectName: project.name, teamId: body.teamId, framework: project.framework, account: project.accountId, link: project.link }, lastCheckedAt: new Date(), lastSyncedAt: new Date(), lastError: null };
-    if (existing) await ctx.db.update(productIntegrations).set(values).where(eq(productIntegrations.id, existing.id));
-    else await ctx.db.insert(productIntegrations).values(values);
-    await ctx.db.delete(deployments).where(eq(deployments.productId, id));
-    if (deps.length) {
-      await ctx.db.insert(deployments).values(
-        deps.map((d) => ({ organizationId: a.orgId, productId: id, provider: "vercel", externalId: d.id, environment: d.target ?? "preview", state: d.state, url: d.url, gitRef: d.gitRef, commitSha: d.commitSha, commitMessage: d.commitMessage, createdAtProvider: d.createdAt })),
-      );
-    }
+    const build = deps[0] ? await vercelBuildLog(token, deps[0].id, body.teamId) : null;
+    const values = { healthDetail: { build }, organizationId: a.orgId, productId: id, kind: "vercel", status: "connected" as const, credentialId, config: { projectId: project.id, projectName: project.name, teamId: body.teamId, framework: project.framework, account: project.accountId, link: project.link }, lastCheckedAt: new Date(), lastSyncedAt: new Date(), lastError: null };
+    await ctx.db.transaction(async (tx) => {
+      if (existing) await tx.update(productIntegrations).set(values).where(eq(productIntegrations.id, existing.id));
+      else await tx.insert(productIntegrations).values(values);
+      await tx.delete(deployments).where(eq(deployments.productId, id));
+      if (deps.length) {
+        await tx.insert(deployments).values(
+          deps.map((d) => ({ organizationId: a.orgId, productId: id, provider: "vercel", externalId: d.id, environment: d.target ?? "preview", state: d.state, url: d.url, gitRef: d.gitRef, commitSha: d.commitSha, commitMessage: d.commitMessage, createdAtProvider: d.createdAt })),
+        );
+      }
+      await fillProductionUrl(tx, a.orgId, id, project.domains, deps);
+    });
     const stack = [...p.techStack];
     if (project.framework && !stack.some((s) => s.name.toLowerCase().includes(project.framework!.toLowerCase()))) stack.push({ name: project.framework, evidence: `Vercel project ${project.name} framework setting` });
     await ctx.db.update(products).set({ techStack: stack, deploymentProvider: "vercel", updatedAt: new Date() }).where(eq(products.id, id));
@@ -281,28 +286,7 @@ export async function registerProductRoutes(app: FastifyInstance, { ctx }: AppDe
     await owned(a.orgId, id);
     const ints = await ctx.db.select().from(productIntegrations).where(eq(productIntegrations.productId, id));
     const out: Record<string, unknown> = {};
-    for (const i of ints) {
-      if (i.status !== "connected" || !i.credentialId) continue;
-      const token = await readCredential(ctx.db, ctx.vault, a.orgId, i.credentialId);
-      if (!token) continue;
-      try {
-        if (i.kind === "github") {
-          const [owner, name] = String(i.config.repository).split("/") as [string, string];
-          out.github = { pulls: await listPulls(token, owner, name), workflowRuns: await listWorkflowRuns(token, owner, name) };
-          await ctx.db.update(productIntegrations).set({ lastSyncedAt: new Date(), lastError: null, healthDetail: out.github as Record<string, unknown> }).where(eq(productIntegrations.id, i.id));
-        }
-        if (i.kind === "vercel") {
-          const deps = await vercelDeployments(token, String(i.config.projectId), (i.config.teamId as string | null) ?? null);
-          await ctx.db.delete(deployments).where(eq(deployments.productId, id));
-          if (deps.length) await ctx.db.insert(deployments).values(deps.map((d) => ({ organizationId: a.orgId, productId: id, provider: "vercel", externalId: d.id, environment: d.target ?? "preview", state: d.state, url: d.url, gitRef: d.gitRef, commitSha: d.commitSha, commitMessage: d.commitMessage, createdAtProvider: d.createdAt })));
-          await ctx.db.update(productIntegrations).set({ lastSyncedAt: new Date(), lastError: null }).where(eq(productIntegrations.id, i.id));
-          out.vercel = { deployments: deps.length };
-        }
-      } catch (e) {
-        await ctx.db.update(productIntegrations).set({ status: "error", lastError: (e as Error).message, lastCheckedAt: new Date() }).where(eq(productIntegrations.id, i.id));
-        out[i.kind] = { error: (e as Error).message };
-      }
-    }
+    for (const i of ints) out[i.kind] = await refreshIntegration(ctx, a.orgId, i.id, true);
     return out;
   });
 

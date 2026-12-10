@@ -11,7 +11,7 @@
     environment:
       NODE_ENV: production
     volumes:
-      - ./var/workspaces:/var/hq/workspaces
+      - ./var/workspaces:/var/hq/workspaces:ro
   scheduler:
     environment:
       NODE_ENV: production

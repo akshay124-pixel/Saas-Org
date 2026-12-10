@@ -122,6 +122,7 @@ export interface SearchInput {
   /** Requesting member role; documents above it are invisible. Agents search as "member". */
   role: string;
   productId?: string | null;
+  matchAnyTerm?: boolean;
   namespaces?: string[];
   trustLevels?: TrustLevel[];
   limit?: number;
@@ -160,14 +161,20 @@ export async function searchKnowledge(db: DbOrTx, input: SearchInput, embedder?:
     sql`d.min_role in (${sql.join(allowedRoles.map((r) => sql`${r}`), sql`, `)})`,
   ];
   if (input.productId) filters.push(sql`(d.product_id = ${input.productId} or d.product_id is null)`);
+  if (input.productId !== undefined) filters.push(sql`(d.mission_id is null or exists (
+    select 1 from missions m where m.id = d.mission_id and m.organization_id = d.organization_id
+      and m.product_id is not distinct from ${input.productId}::uuid))`);
+  if (input.productId === null) filters.push(sql`d.product_id is null`);
   if (input.namespaces?.length) filters.push(sql`d.namespace in (${sql.join(input.namespaces.map((n) => sql`${n}`), sql`, `)})`);
   if (input.trustLevels?.length) filters.push(sql`d.trust_level in (${sql.join(input.trustLevels.map((t) => sql`${t}`), sql`, `)})`);
   const where = sql.join(filters, sql` and `);
 
+  const terms = input.query.match(/[\p{L}\p{N}_-]+/gu)?.slice(0, 64) ?? [];
+  const query = input.matchAnyTerm ? terms.join(" OR ") : input.query;
   const keyword = (await db.execute(sql`
     select c.id as chunk_id, ts_rank_cd(c.tsv, q) as rank
     from knowledge_chunks c join knowledge_documents d on d.id = c.document_id,
-         websearch_to_tsquery('english', ${input.query}) q
+         websearch_to_tsquery('english', ${query}) q
     where ${where} and c.tsv @@ q
     order by rank desc limit ${limit * 3}
   `)) as unknown as { chunk_id: string }[];

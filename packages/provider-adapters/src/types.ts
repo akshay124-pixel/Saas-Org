@@ -23,6 +23,8 @@ export interface ExecutionRequest {
   jsonSchema: Record<string, unknown>;
   model?: string | null;
   cwd?: string | null;
+  /** Credential-free snapshot selected by the authorized backend. */
+  vercelSnapshot?: string;
   tools: ToolGrants;
   timeoutSec: number;
   signal: AbortSignal;

@@ -63,6 +63,11 @@ export async function getRepo(token: string, owner: string, name: string): Promi
   };
 }
 
+export async function branchCommit(token: string, owner: string, name: string, branch: string) {
+  const data = await gh<{ sha: string }>(token, `/repos/${owner}/${name}/commits/${encodeURIComponent(branch)}`);
+  return data.sha;
+}
+
 export async function getLanguages(token: string, owner: string, name: string): Promise<Record<string, number>> {
   return gh(token, `/repos/${owner}/${name}/languages`);
 }

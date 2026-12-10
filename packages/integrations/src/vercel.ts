@@ -1,3 +1,5 @@
+import { redact } from "@hq/shared";
+
 /** Minimal Vercel REST client. Read-only operations only in this phase. */
 const API = "https://api.vercel.com";
 
@@ -47,7 +49,7 @@ async function vc<T>(token: string, path: string, teamId?: string | null): Promi
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string } };
     const code = body.error?.code ?? null;
-    throw new VercelError(friendlyMessage(res.status, code, body.error?.message, Boolean(team)), res.status, code, path.split("?")[0]!);
+    throw new VercelError(friendlyMessage(res.status, code, body.error?.message?.replaceAll(token.trim(), "[REDACTED]"), Boolean(team)), res.status, code, path.split("?")[0]!);
   }
   return (await res.json()) as T;
 }
@@ -76,6 +78,16 @@ export async function vercelFindProject(token: string, nameOrId: string, teamId?
     link: r.link ? { type: r.link.type, repo: r.link.repo ?? `${r.link.org ?? ""}/${r.link.repo ?? ""}`, productionBranch: r.link.productionBranch } : null,
     domains: ((r.targets?.production?.alias as string[] | undefined) ?? []).slice(0, 10),
   };
+}
+
+export async function vercelBuildLog(token: string, deploymentId: string, teamId?: string | null) {
+  try {
+    const events = await vc<{ text?: string; payload?: { text?: string } }[]>(token, `/v3/deployments/${encodeURIComponent(deploymentId)}/events?limit=30&direction=backward`, teamId);
+    const lines = events.map((event) => event.text ?? event.payload?.text ?? "").filter(Boolean);
+    return { deploymentId, lines: lines.map((line) => redact(line.replaceAll(token, "[REDACTED]")).slice(0, 300)).slice(0, 30) };
+  } catch (error) {
+    return { deploymentId, unavailable: error instanceof VercelError ? `HTTP ${error.status}` : "Build log unavailable" };
+  }
 }
 
 export async function vercelDeployments(token: string, projectId: string, teamId?: string | null, limit = 20) {

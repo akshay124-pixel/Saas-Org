@@ -11,7 +11,7 @@ function NewMission() {
   const router = useRouter();
   const params = useSearchParams();
   const products = useQuery({ queryKey: ["products"], queryFn: () => api<{ products: Product[] }>("/api/products") });
-  const [v, setV] = useState({ title: "", objective: params.get("objective") ?? "", productId: "", budgetUsd: "", priority: "1" });
+  const [v, setV] = useState({ title: "", objective: params.get("objective") ?? "", productId: params.get("productId") ?? "unselected", budgetUsd: "", priority: "1" });
   const create = useMutation({
     mutationFn: () =>
       post<{ mission: Mission }>("/api/missions", {
@@ -37,7 +37,8 @@ function NewMission() {
           <div className="grid gap-4 sm:grid-cols-3">
             <Field label="Product">
               <Select value={v.productId} onChange={(e) => setV({ ...v, productId: e.target.value })}>
-                <option value="">None</option>
+                <option value="unselected" disabled>Select scope</option>
+                <option value="">Organization-wide</option>
                 {products.data?.products.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
@@ -60,7 +61,7 @@ function NewMission() {
           <Notice>Planning starts immediately (read-only). If the plan needs your approval, execution waits for it under Approvals.</Notice>
           {create.error && <ErrorBox error={create.error} />}
           <div className="flex justify-end">
-            <Button variant="primary" loading={create.isPending} disabled={v.objective.trim().length < 10} onClick={() => create.mutate()}>
+            <Button variant="primary" loading={create.isPending} disabled={v.objective.trim().length < 10 || v.productId === "unselected"} onClick={() => create.mutate()}>
               Create mission
             </Button>
           </div>

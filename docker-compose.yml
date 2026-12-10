@@ -66,7 +66,7 @@ services:
       REDIS_URL: redis://redis:6379
       HQ_WORKSPACES_DIR: /var/hq/workspaces
     volumes:
-      - workspaces:/var/hq/workspaces
+      - workspaces:/var/hq/workspaces:ro
       - cli-home:/home/node   # Claude Code / Codex CLI logins (subscription auth) persist here
     depends_on:
       postgres: { condition: service_healthy }

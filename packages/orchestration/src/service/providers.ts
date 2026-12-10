@@ -43,11 +43,7 @@ export async function routeFor(
 ): Promise<RouteResult> {
   const [org] = await db.select({ settings: organizations.settings }).from(organizations).where(eq(organizations.id, orgId)).limit(1);
   const providers = await routableProviders(ctx, db, orgId);
-  // Prefer a route that satisfies all needs; degrade web/workspace needs rather than failing,
-  // because the agent can then report missing access as a blocker instead of hallucinating.
-  const full = routeExecution(providers, { ...req, allowPaidApi: Boolean(org?.settings.allowPaidApiFallback) });
-  if (full.ok) return full;
-  return routeExecution(providers, { ...req, needs: {}, allowPaidApi: Boolean(org?.settings.allowPaidApiFallback) });
+  return routeExecution(providers, { ...req, allowPaidApi: Boolean(org?.settings.allowPaidApiFallback) });
 }
 
 export async function adapterSettings(ctx: Pick<HqContext, "vault">, db: DbOrTx, row: ProviderRow): Promise<ProviderSettingsInput> {

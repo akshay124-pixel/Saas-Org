@@ -27,7 +27,7 @@ import { createApprovalRequest } from "./approvals";
 import { appendAudit } from "./audit";
 import type { HqContext } from "./context";
 import { emitEvent, notify } from "./events";
-import { setMissionStatus, type Mission } from "./missions";
+import { departmentCanAccess, productContext, readableSnapshot, researchQuery, setMissionStatus, type Mission } from "./missions";
 import { adapterSettings } from "./providers";
 
 type Execution = typeof agentExecutions.$inferSelect;
@@ -127,6 +127,23 @@ export async function runExecution(ctx: HqContext, executionId: string, workerId
   let result: ExecutionResult;
   try {
     record("status", { message: `Running on ${adapter.label}${exec.model ? ` (${exec.model})` : ""} — ${exec.mode} execution` });
+    if (exec.missionId) {
+      const [m] = await ctx.db.select().from(missions).where(and(eq(missions.id, exec.missionId), eq(missions.organizationId, exec.organizationId))).limit(1);
+      const product = m ? await productContext(ctx.db, exec.organizationId, m.productId) : null;
+      const [agent] = await ctx.db.select().from(agents).where(and(eq(agents.id, exec.agentId), eq(agents.organizationId, exec.organizationId))).limit(1);
+      const resources = exec.input.resources as { memory?: number; vercel?: boolean; productId?: string | null } | undefined;
+      if (!m || !agent || (m.productId && (!product || !await departmentCanAccess(ctx.db, agent, product.product))) ||
+        (resources && resources.productId !== m.productId) ||
+        (resources?.memory && !agent.toolAllowlist.includes("knowledge.read")) ||
+        (resources?.vercel && (!agent.toolAllowlist.includes("integration.read") || !product?.integrations.some((i) => i.kind === "vercel" && i.status === "connected"))) ||
+        (input.tools.webAccess && !agent.toolAllowlist.some((g) => g === "research.web" || g === "web.read"))) {
+        throw new Error("The product resource grant has changed since dispatch");
+      }
+      if (input.tools.workspaceRead) {
+        const snapshot = product ? await readableSnapshot(ctx, product, exec.input.baseCommit ?? product.repo?.analysis?.commit) : null;
+        if (!snapshot || snapshot !== exec.workspacePath || !agent.toolAllowlist.includes("repo.read")) throw new Error("Repository authorization or pinned snapshot is no longer available");
+      }
+    }
     result = await adapter.execute(
       {
         executionId: exec.id,
@@ -135,6 +152,7 @@ export async function runExecution(ctx: HqContext, executionId: string, workerId
         jsonSchema: jsonSchemaFor(input.schemaKey),
         model: exec.model,
         cwd: exec.workspacePath,
+        vercelSnapshot: typeof exec.input.vercelSnapshot === "string" ? exec.input.vercelSnapshot : undefined,
         tools: input.tools,
         timeoutSec: exec.timeoutSec,
         signal: ctrl.signal,
@@ -226,7 +244,7 @@ async function refreshAgentRuntime(tx: DbOrTx, agentId: string) {
 export async function finishSuccess(ctx: HqContext, exec: Execution, output: Record<string, unknown>, rawText?: string, sessionId?: string) {
   const missionId = exec.missionId;
   await ctx.db.transaction(async (tx) => {
-    const [cur] = await tx.select().from(agentExecutions).where(eq(agentExecutions.id, exec.id)).limit(1);
+    const [cur] = await tx.select().from(agentExecutions).where(eq(agentExecutions.id, exec.id)).for("update").limit(1);
     if (!cur || !["running", "waiting_input"].includes(cur.status)) return; // already finalized/cancelled
     await tx
       .update(agentExecutions)
@@ -399,6 +417,18 @@ async function applyTaskResult(ctx: HqContext, tx: DbOrTx, exec: Execution, r: T
   const [org] = await tx.select().from(organizations).where(eq(organizations.id, t.organizationId)).limit(1);
 
   const artifactId = await saveArtifact(tx, exec, "report", t.title, r.deliverable || r.summary, { status: r.status, sources: r.sources });
+  if (m && r.status === "completed" && t.kind === "research" && (exec.input.tools as ToolGrants)?.webAccess && r.sources.some((s) => /^https?:/.test(s.ref))) {
+    await ingestDocument(tx, { organizationId: m.organizationId, productId: m.productId, namespace: `research:${exec.id}`, category: "web-research", title: t.title,
+      content: `${r.deliverable}\n\nSources: ${JSON.stringify(r.sources)}`, trustLevel: "unverified_observation", sourceType: "research", sourceUri: `artifact:${artifactId}`,
+      createdByAgentId: exec.agentId, missionId: m.id, metadata: { query: researchQuery(t) }, expiresAt: new Date(Date.now() + 86400_000) });
+  }
+  if (m && r.status === "completed") {
+    await ingestDocument(tx, {
+      organizationId: m.organizationId, productId: m.productId, missionId: m.id, namespace: `mission:${m.id}`,
+      category: "task-result", title: t.title, content: [r.summary, r.deliverable, JSON.stringify(r.findings), JSON.stringify(r.sources)].join("\n\n"),
+      trustLevel: "agent_recommendation", sourceType: "task", sourceUri: `artifact:${artifactId}`, createdByAgentId: exec.agentId,
+    });
+  }
   const artifactIds = [artifactId];
   const { baseCommit, repositoryId } = exec.input;
   if (t.kind === "implementation" && exec.workspacePath && r.patch?.startsWith("diff --git ") &&
@@ -591,7 +621,7 @@ export async function finishFailure(ctx: HqContext, exec: Execution, err: Normal
   const status = err.code === "CANCELLED" ? "cancelled" : err.code === "TIMEOUT" ? "timed_out" : "failed";
   let deadLetter: Record<string, unknown> | null = null;
   await ctx.db.transaction(async (tx) => {
-    const [cur] = await tx.select().from(agentExecutions).where(eq(agentExecutions.id, exec.id)).limit(1);
+    const [cur] = await tx.select().from(agentExecutions).where(eq(agentExecutions.id, exec.id)).for("update").limit(1);
     if (!cur || !["running", "queued", "waiting_input"].includes(cur.status)) return;
     await tx
       .update(agentExecutions)

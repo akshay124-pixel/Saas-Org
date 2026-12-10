@@ -315,6 +315,9 @@ export default function MissionDetailPage({ params }: { params: Promise<{ id: st
                   </Td>
                   <Td className="text-xs">
                     {e.providerKey ?? "—"} {e.model && <span className="text-faint">/ {e.model}</span>}
+                    {e.resources && <div className="mt-1 text-xs text-muted">
+                      {e.resources.commit ? `Source @ ${e.resources.commit.slice(0, 7)}` : "No source grant"} | {e.resources.memory} memory excerpts | {e.resources.vercel ? "Vercel snapshot" : "No Vercel context"} | Web {e.resources.web ? "enabled" : "off"}
+                    </div>}
                     {e.mode && <div className="text-faint">{e.mode}</div>}
                   </Td>
                   <Td className="text-xs">{span(e.startedAt, e.finishedAt)}</Td>

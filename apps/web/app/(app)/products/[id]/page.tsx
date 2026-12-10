@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { use, useState } from "react";
 import { Badge, Button, Card, Empty, ErrorBox, Field, Input, Loading, Notice, PageHeader, StatusBadge, Table, Td } from "@/components/ui";
-import { api, del, errorMessage, post } from "@/lib/api";
+import { api, del, errorMessage, patch, post } from "@/lib/api";
 import { can, useAuth } from "@/lib/auth";
 import { ago, dt, titleCase } from "@/lib/format";
 import type { Mission, Product } from "@/lib/types";
@@ -42,6 +42,12 @@ export default function ProductPage({ params }: { params: Promise<{ id: string }
   const missions = useQuery({ queryKey: ["missions", "product", id], queryFn: () => api<{ missions: Mission[] }>(`/api/missions?productId=${id}`) });
   const [err, setErr] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["product", id] });
+  const [liveUrl, setLiveUrl] = useState("");
+  const saveUrl = useMutation({
+    mutationFn: () => patch(`/api/products/${id}`, { liveUrl: liveUrl.trim() }),
+    onSuccess: async () => { await Promise.all([refresh(), qc.invalidateQueries({ queryKey: ["products"] })]); },
+    onError: (e) => setErr(errorMessage(e)),
+  });
   const action = useMutation({
     mutationFn: (path: string) => post(path),
     onSuccess: refresh,
@@ -61,7 +67,7 @@ export default function ProductPage({ params }: { params: Promise<{ id: string }
   const live = p.environment?.liveCheck;
   const gh = d.integrations.find((i) => i.kind === "github");
   const vc = d.integrations.find((i) => i.kind === "vercel");
-  const repo = d.repositories[0];
+  const repo = gh?.status === "connected" ? d.repositories.find((r) => `${r.owner}/${r.name}` === gh.config.repository) : undefined;
   const launched = (key: string) => p.onboarding?.[`mission_${key}`];
 
   return (
@@ -86,10 +92,14 @@ export default function ProductPage({ params }: { params: Promise<{ id: string }
         }
       />
       {err && <ErrorBox error={err} />}
+      {!p.liveUrl && admin && <form className="flex items-end gap-2" onSubmit={(event) => { event.preventDefault(); saveUrl.mutate(); }}>
+        <Field label="Production URL"><Input type="url" required value={liveUrl} placeholder="https://" onChange={(event) => setLiveUrl(event.target.value)} /></Field>
+        <Button type="submit" loading={saveUrl.isPending}>Save URL</Button>
+      </form>}
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
-          <Card title="Initial missions" action={<span className="text-xs text-faint">Nothing runs until you launch it</span>}>
+          <Card title="Initial missions" action={<Link href={`/missions/new?productId=${id}`} className="text-xs text-accent">New product mission</Link>}>
             <ul className="divide-y divide-line">
               {d.initialMissions.map((m) => {
                 const l = launched(m.key);
@@ -126,9 +136,10 @@ export default function ProductPage({ params }: { params: Promise<{ id: string }
                   {repo.defaultBranch && <Badge>{repo.defaultBranch}</Badge>}
                   {repo.analysis?.defaultBranchProtected === false && <Badge tone="amber">default branch unprotected</Badge>}
                   {repo.analysis?.defaultBranchProtected === true && <Badge tone="green">branch protected</Badge>}
+                  {!repo.analysis?.hasCheckout && <Badge tone="amber">Source snapshot unavailable</Badge>}
                   {repo.analysis?.hasCheckout && <Badge tone="blue">read-only checkout @ {repo.analysis.commit?.slice(0, 7)}</Badge>}
                 </div>
-                {repo.analysis?.checkoutError && <Notice tone="amber">Checkout failed: {repo.analysis.checkoutError}. Agents can still use API-level analysis.</Notice>}
+                {repo.analysis?.checkoutError && <Notice tone="amber">Checkout failed: {repo.analysis.checkoutError}. Repository reads are waiting for a successful sync.</Notice>}
                 <dl className="grid gap-3 sm:grid-cols-4">
                   <div>
                     <dt className="text-xs text-faint">Files</dt>

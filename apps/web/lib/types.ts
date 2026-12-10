@@ -78,6 +78,7 @@ export interface Task {
 }
 
 export interface Execution {
+  resources?: { memory: number; vercel: boolean; web: boolean; commit?: string | null } | null;
   id: string;
   agentId: string | null;
   agentTitle?: string | null;

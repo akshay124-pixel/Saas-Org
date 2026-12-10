@@ -85,7 +85,7 @@ export function doomedTasks(tasks: TaskStateLite[]): string[] {
       if (doomed.has(t.id) || t.status !== "pending") continue;
       const bad = t.dependsOn.some((d) => {
         const dep = byId.get(d);
-        return !dep || dep.status === "failed" || dep.status === "cancelled" || doomed.has(d);
+        return !dep || dep.status === "blocked" || dep.status === "failed" || dep.status === "cancelled" || doomed.has(d);
       });
       if (bad) {
         doomed.add(t.id);

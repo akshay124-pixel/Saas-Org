@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { fillProductionUrl } from "../../apps/api/src/resource-sync";
 import { buildApp } from "../../apps/api/src/app";
 import { startProviderHealthWorker } from "../../apps/worker/src/provider-health";
 import { providerRegistry } from "@hq/provider-adapters";
@@ -61,6 +62,20 @@ afterAll(async () => {
   await app.close();
   await infra.close();
   await h.dbh.close();
+});
+
+it("persists the product URL and scopes Vercel alias backfill to the registered product", async () => {
+  const created = await app.inject({ method: "POST", url: "/api/products", headers: as(founder), payload: { name: "URL verification" } });
+  expect(created.statusCode).toBe(200);
+  const { product } = created.json();
+  const url = `/api/products/${product.id}`;
+  await fillProductionUrl(h.ctx.db, product.organizationId, product.id, ["hq.example.test"], []);
+  expect((await app.inject({ url, headers: as(founder) })).json().product.liveUrl).toBe("https://hq.example.test");
+  const updated = await app.inject({ method: "PATCH", url, headers: as(founder), payload: { liveUrl: "https://custom.example.test" } });
+  expect(updated.statusCode).toBe(200);
+  await fillProductionUrl(h.ctx.db, product.organizationId, product.id, ["other.example.test"], []);
+  expect((await app.inject({ url, headers: as(founder) })).json().product.liveUrl).toBe("https://custom.example.test");
+  expect((await app.inject({ url, headers: as(other) })).statusCode).toBe(404);
 });
 
 describe("worker-only CLI health checks", () => {

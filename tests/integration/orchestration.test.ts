@@ -13,12 +13,14 @@ import {
   products,
   providerConfigurations,
   tasks,
+  taskDependencies,
   usageRecords,
 } from "@hq/database";
 import { ingestDocument } from "@hq/knowledge";
 import {
   appendAudit,
   cancelMission,
+  tickMission,
   createMission,
   decideApproval,
   engageKillSwitch,
@@ -261,6 +263,22 @@ describe("mission lifecycle (real engine, deterministic provider)", () => {
 });
 
 describe("recovery from lost wakeups", () => {
+  it("propagates a blocked source task and preserves completed tasks across duplicate ticks", async () => {
+    const m = await createMission(ctx, { organizationId: orgId, objective: "Verify the registered source checkout." });
+    await ctx.db.update(missions).set({ status: "EXECUTING" }).where(eq(missions.id, m.id));
+    const [blocked, dependent] = await ctx.db.insert(tasks).values([
+      { organizationId: orgId, missionId: m.id, planKey: "read", title: "Read source", description: "Read source", status: "blocked", lastError: "Missing repository access" },
+      { organizationId: orgId, missionId: m.id, planKey: "report", title: "Report", description: "Report", status: "pending" },
+      { organizationId: orgId, missionId: m.id, planKey: "done", title: "Prior work", description: "Prior work", status: "completed" },
+    ]).returning();
+    await ctx.db.insert(taskDependencies).values({ taskId: dependent!.id, dependsOnTaskId: blocked!.id });
+    await Promise.all([tickMission(ctx, m.id), tickMission(ctx, m.id)]);
+    expect((await mission(m.id)).status).toBe("BLOCKED");
+    expect((await missionTasks(m.id)).find((t) => t.planKey === "done")?.status).toBe("completed");
+    expect((await missionTasks(m.id)).find((t) => t.planKey === "report")?.status).toBe("blocked");
+    expect(await ctx.db.select().from(agentExecutions).where(eq(agentExecutions.missionId, m.id))).toHaveLength(0);
+  });
+
   it("the maintenance sweep finds an executing mission whose next task was never promoted", async () => {
     const { missionsNeedingTick, tickMission } = await import("@hq/orchestration");
     const m = await createMission(ctx, { organizationId: orgId, objective: "Gate [[test:approval]]", createdByUserId: userId });
