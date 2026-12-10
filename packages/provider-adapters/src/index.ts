@@ -6,7 +6,7 @@ import type { ProviderAdapter } from "./types";
 
 export * from "./types";
 export { runProcess, killTree, which } from "./process";
-export { buildClaudeArgs, claudeToolList, claudeAllowedTools } from "./claude-code";
+export { buildClaudeArgs, claudeToolList, claudeAllowedTools, classifyClaudeError, rateLimitRejectedUntil } from "./claude-code";
 export { resolveCodex, classifyCodexError } from "./codex";
 export { toStrictJsonSchema, strictSchemaIssues, normalizeStrictOutput } from "./strict-schema";
 

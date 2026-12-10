@@ -240,7 +240,22 @@ export async function finishSuccess(ctx: HqContext, exec: Execution, output: Rec
     else if (exec.purpose === "review" && exec.missionId) await applyReview(ctx, tx, exec, MissionReview.parse(output));
     else if (exec.purpose === "assistant") await applyAssistant(ctx, tx, exec, output);
   });
+  await clearStaleProviderLimit(ctx.db, exec);
   if (missionId) await ctx.queues.enqueueTick(missionId);
+}
+
+/**
+ * A successful inference proves the provider is usable now: clear any persisted limit/cooldown
+ * (stale or from a false positive). Genuine limits are re-recorded by the next rejected request.
+ */
+export async function clearStaleProviderLimit(db: DbOrTx, exec: Pick<Execution, "input">) {
+  const providerConfigId = (exec.input as unknown as Partial<ExecInput>).providerConfigId;
+  if (!providerConfigId) return;
+  await db
+    .update(providerConfigurations)
+    .set({ health: "healthy", limitedUntil: null })
+    .where(and(eq(providerConfigurations.id, providerConfigId), sql`(${providerConfigurations.health} in ('limited', 'unknown') or ${providerConfigurations.limitedUntil} is not null)`))
+    .catch(() => {});
 }
 
 async function convId(tx: DbOrTx, missionId: string) {
@@ -586,7 +601,16 @@ export async function finishFailure(ctx: HqContext, exec: Execution, err: Normal
     await emitEvent(ctx, tx, { organizationId: exec.organizationId, type: `execution.${status}`, summary: `Execution ${status}: ${err.message.slice(0, 200)}`, subjectType: "execution", subjectId: exec.id, actorType: "agent", actorId: exec.agentId, payload: { code: err.code, missionId: exec.missionId, taskId: exec.taskId } });
 
     const input = exec.input as unknown as ExecInput;
-    const providerIssue = err.code === "PROVIDER_LIMITED" || err.code === "PROVIDER_UNAUTHENTICATED" || err.code === "PROVIDER_UNAVAILABLE";
+    // INVALID_REQUEST: this provider rejects the request shape (e.g. its structured-output schema). Retrying it
+    // cannot succeed, so it is taken out of routing and the work falls back to another eligible provider.
+    const providerIssue = err.code === "PROVIDER_LIMITED" || err.code === "PROVIDER_UNAUTHENTICATED" || err.code === "PROVIDER_UNAVAILABLE" || err.code === "INVALID_REQUEST";
+    if (err.code === "INVALID_REQUEST") {
+      await tx
+        .update(providerConfigurations)
+        .set({ health: "unavailable", healthDetail: { reason: `Provider rejected the request: ${redact(err.message).slice(0, 500)}`, code: err.code, at: new Date().toISOString() } })
+        .where(eq(providerConfigurations.id, input.providerConfigId));
+      await notify(ctx, tx, { organizationId: exec.organizationId, kind: "provider.issue", title: `${exec.providerKey} rejected a request — routing to other providers`, link: "/settings/providers", severity: "high" });
+    }
     if (err.code === "PROVIDER_LIMITED" || err.code === "PROVIDER_UNAUTHENTICATED") {
       const until = err.code === "PROVIDER_LIMITED" ? (err.retryAfter ?? new Date(Date.now() + 30 * 60_000)) : null;
       await tx

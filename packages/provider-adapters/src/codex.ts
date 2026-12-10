@@ -105,6 +105,8 @@ export const codexAdapter: ProviderAdapter = {
     let outputTokens: number | undefined;
     let threadId: string | undefined;
     let failure: string | undefined;
+    let turnCompleted = false;
+    const streamErrors: string[] = [];
     let toolCalls = 0;
     try {
       const res = await runProcess({
@@ -137,20 +139,26 @@ export const codexAdapter: ProviderAdapter = {
             }
             if (ev.type === "item.completed" && item.type === "file_change") req.onEvent({ type: "tool_use", tool: "file_change", input: { changes: item.changes } });
           } else if (ev.type === "turn.completed") {
+            turnCompleted = true;
             inputTokens = ev.usage?.input_tokens;
             outputTokens = ev.usage?.output_tokens;
-          } else if (ev.type === "turn.failed" || ev.type === "error") {
-            failure = String(ev.error?.message ?? ev.message ?? "Codex error");
+          } else if (ev.type === "turn.failed") {
+            failure = String(ev.error?.message ?? ev.message ?? "Codex turn failed");
+          } else if (ev.type === "error") {
+            // Stream errors may be transient (Codex reconnects); they only count if the turn never completes.
+            streamErrors.push(String(ev.error?.message ?? ev.message ?? "Codex error"));
           }
         },
       });
       const usage = { inputTokens, outputTokens, costKind: "subscription" as const, durationMs: res.durationMs, toolCalls };
       if (res.cancelled) return { ok: false, error: { code: "CANCELLED", message: "Execution cancelled", retryable: false }, usage };
       if (res.timedOut) return { ok: false, error: { code: "TIMEOUT", message: `Timed out after ${req.timeoutSec}s`, retryable: true }, usage };
-      const err = classifyCodexError(failure ?? (res.exitCode !== 0 ? res.stderr : ""), res.exitCode);
+      const fatal = failure ?? (!turnCompleted && streamErrors.length ? streamErrors.at(-1) : undefined);
+      const err = turnCompleted && !failure && res.exitCode === 0 ? null : classifyCodexError(fatal ?? (res.exitCode !== 0 ? res.stderr : ""), res.exitCode);
       if (err) return { ok: false, error: err, rawText: lastMessage, usage, externalSessionId: threadId };
+      if (!lastMessage.trim()) return { ok: false, error: { code: "INVALID_OUTPUT", message: "Codex returned no final message", retryable: true }, usage, externalSessionId: threadId };
       try {
-        return { ok: true, output: normalizeStrictOutput(req.jsonSchema, JSON.parse(lastMessage)), rawText: lastMessage, usage, externalSessionId: threadId };
+        return { ok: true, output: normalizeStrictOutput(req.jsonSchema, JSON.parse(stripFence(lastMessage))), rawText: lastMessage, usage, externalSessionId: threadId };
       } catch {
         return { ok: false, error: { code: "INVALID_OUTPUT", message: "Codex final message was not valid JSON", retryable: true }, rawText: lastMessage, usage };
       }
@@ -160,14 +168,22 @@ export const codexAdapter: ProviderAdapter = {
   },
 };
 
+/** Tolerates a final message wrapped in a ```json fence. */
+function stripFence(text: string): string {
+  const m = text.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/);
+  return m ? m[1]! : text;
+}
+
 export function classifyCodexError(text: string, exitCode: number | null): NormalizedError | null {
   if (!text && exitCode === 0) return null;
   const lower = text.toLowerCase();
   // 400-class request rejections (bad schema/params) fail identically on every retry.
-  if (/invalid_json_schema|invalid schema for response_format|invalid_request_error|unsupported_parameter/.test(lower))
+  if (/invalid_json_schema|invalid schema for response_format|invalid_request_error|unsupported_parameter|"status":\s*400|http 400/.test(lower))
     return { code: "INVALID_REQUEST", message: text.slice(0, 1000), retryable: false };
-  if (/usage limit|rate limit|429|quota/.test(lower)) return { code: "PROVIDER_LIMITED", message: "Codex usage limit reached", retryable: true };
-  if (/not logged in|unauthorized|401|login/.test(lower)) return { code: "PROVIDER_UNAUTHENTICATED", message: "Codex is not authenticated", retryable: false };
+  if (/usage limit|rate limit|rate_limit|\b429\b|quota|too many requests/.test(lower)) return { code: "PROVIDER_LIMITED", message: "Codex usage limit reached", retryable: true };
+  if (/not logged in|unauthorized|\b401\b|please log ?in|codex login|token (has )?expired|refresh token/.test(lower)) return { code: "PROVIDER_UNAUTHENTICATED", message: "Codex is not authenticated", retryable: false };
+  if (/econnreset|enotfound|etimedout|eai_again|stream disconnected|network error|connection (refused|reset)|\b50[234]\b/.test(lower))
+    return { code: "PROVIDER_UNAVAILABLE", message: `Codex could not reach the provider: ${text.slice(0, 300)}`, retryable: true };
   if (!text) return { code: "EXECUTION_ERROR", message: `codex exited with code ${exitCode}`, retryable: true };
   return { code: "EXECUTION_ERROR", message: text.slice(0, 1000), retryable: true };
 }

@@ -175,7 +175,9 @@ export const claudeCodeAdapter: ProviderAdapter = {
             case "rate_limit_event": {
               const info = ev.rate_limit_info ?? {};
               req.onEvent({ type: "rate_limit", info });
-              if (info.status && info.status !== "allowed" && info.resetsAt) limitedUntil = new Date(Number(info.resetsAt) * 1000);
+              // Only a rejection is a limit; "allowed_warning" (e.g. 80% of the weekly quota) is informational.
+              const until = rateLimitRejectedUntil(info);
+              if (until) limitedUntil = until;
               break;
             }
             case "result":
@@ -208,7 +210,9 @@ export const claudeCodeAdapter: ProviderAdapter = {
       if (res.cancelled) return { ok: false, error: { code: "CANCELLED", message: "Execution cancelled", retryable: false }, usage: providerUsage };
       if (res.timedOut) return { ok: false, error: { code: "TIMEOUT", message: `Timed out after ${req.timeoutSec}s`, retryable: true }, usage: providerUsage };
 
-      const err = classifyClaudeError(isError, apiErrorStatus, errorTexts.join("\n"), limitedUntil, res.exitCode);
+      // A successful structured result is authoritative: stale warnings/limit metadata must not turn it into a failure.
+      const succeeded = !isError && structured !== undefined;
+      const err = succeeded ? null : classifyClaudeError(isError, apiErrorStatus, errorTexts.join("\n"), limitedUntil, res.exitCode);
       if (err) return { ok: false, error: err, rawText: resultText, usage: providerUsage, externalSessionId: sessionId };
       if (structured === undefined) {
         return {
@@ -226,17 +230,34 @@ export const claudeCodeAdapter: ProviderAdapter = {
   },
 };
 
-function classifyClaudeError(isError: boolean, status: number | undefined, text: string, limitedUntil: Date | undefined, exitCode: number | null): NormalizedError | null {
+/** Reset time of a rate-limit event that actually rejected the request; undefined for allowed/allowed_warning. */
+export function rateLimitRejectedUntil(info: { status?: unknown; resetsAt?: unknown }): Date | undefined {
+  if (info.status !== "rejected") return undefined;
+  const secs = Number(info.resetsAt);
+  // Unknown reset → caller falls back to a short cooldown rather than an arbitrary long one.
+  return Number.isFinite(secs) && secs > 0 ? new Date(secs * 1000) : new Date(Date.now() + 5 * 60_000);
+}
+
+/**
+ * Classifies a failed Claude Code run. Limit detection only trusts structured signals (a rejected
+ * rate_limit_event, HTTP 429) or the CLI's own error result text, never stray stderr chatter.
+ */
+export function classifyClaudeError(isError: boolean, status: number | undefined, text: string, limitedUntil: Date | undefined, exitCode: number | null): NormalizedError | null {
   const lower = text.toLowerCase();
-  if (limitedUntil || status === 429 || /usage limit|rate limit|limit reached/.test(lower)) {
+  const failed = isError || (exitCode !== 0 && exitCode !== null);
+  if (limitedUntil || status === 429 || (failed && /usage limit reached|limit reached|rate limit|5-hour limit|weekly limit|out of extra usage/.test(lower))) {
     return { code: "PROVIDER_LIMITED", message: "Claude subscription usage limit reached", retryable: true, retryAfter: limitedUntil };
   }
-  if (status === 401 || /not logged in|please run \/login|authentication|invalid api key/.test(lower)) {
+  if (status === 401 || status === 403 || (failed && /not logged in|please run \/login|invalid api key|oauth token (has )?expired|authentication_error/.test(lower))) {
     return { code: "PROVIDER_UNAUTHENTICATED", message: "Claude Code is not authenticated", retryable: false };
   }
+  if (status === 400) return { code: "INVALID_REQUEST", message: text.slice(0, 1000) || "Anthropic API rejected the request (400)", retryable: false };
   if (status && status >= 500) return { code: "PROVIDER_UNAVAILABLE", message: `Anthropic API error ${status}`, retryable: true };
+  if (failed && /econnreset|enotfound|etimedout|eai_again|socket hang up|network error|fetch failed/.test(lower)) {
+    return { code: "PROVIDER_UNAVAILABLE", message: `Network error reaching Anthropic: ${text.slice(0, 300)}`, retryable: true };
+  }
   if (isError) return { code: "EXECUTION_ERROR", message: text.slice(0, 1000) || "Claude Code reported an error", retryable: true };
-  if (exitCode !== 0 && exitCode !== null && !text.includes("structured")) {
+  if (exitCode !== 0 && exitCode !== null) {
     return { code: "EXECUTION_ERROR", message: `claude exited with code ${exitCode}: ${text.slice(0, 800)}`, retryable: true };
   }
   return null;

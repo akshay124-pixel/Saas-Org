@@ -50,9 +50,18 @@ function nullable(s: Json): Json {
   return { anyOf: [s, { type: "null" }] };
 }
 
+/** `{}` / `z.unknown()`: no type, composition, reference, enum or const. Strict mode cannot express "anything". */
+function isUntypedSchema(s: Json): boolean {
+  return !("type" in s) && !("anyOf" in s) && !("oneOf" in s) && !("allOf" in s) && !("$ref" in s) && !("enum" in s) && !("const" in s) && !isObj(s.properties);
+}
+
 function convert(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(convert);
   if (!isObj(node)) return node;
+  if (isUntypedSchema(node)) {
+    const desc = typeof node.description === "string" ? `${node.description} ` : "";
+    return { type: "string", description: `${desc}(JSON-encoded value)`.trim() };
+  }
   if (isRecordSchema(node)) {
     const desc = typeof node.description === "string" ? `${node.description} ` : "";
     return { type: "string", description: `${desc}(JSON-encoded object, e.g. "{}")`.trim() };
@@ -82,12 +91,24 @@ function convert(node: unknown): unknown {
 
 /** Converts a canonical JSON Schema into one accepted by OpenAI strict structured outputs. Pure; does not mutate. */
 export function toStrictJsonSchema(schema: Json): Json {
-  return convert(schema) as Json;
+  // Strict mode requires the root itself to be an object schema; inline a root-level $ref.
+  let root = schema;
+  const ref = typeof schema.$ref === "string" ? schema.$ref.match(/^#\/(definitions|\$defs)\/(.+)$/) : null;
+  if (ref) {
+    const defs = schema[ref[1]!] as Json | undefined;
+    const target = defs?.[ref[2]!];
+    if (isObj(target)) {
+      root = { ...schema, ...target };
+      delete root.$ref;
+    }
+  }
+  return convert(root) as Json;
 }
 
 /** Lists strict-mode violations (empty when compliant). Used to fail fast instead of sending a doomed request. */
 export function strictSchemaIssues(schema: Json): string[] {
   const issues: string[] = [];
+  if (!types(schema).includes("object") || "anyOf" in schema || "$ref" in schema) issues.push("schema: root must be a plain object schema");
   const walk = (s: unknown, at: string) => {
     if (Array.isArray(s)) return s.forEach((x, i) => walk(x, `${at}[${i}]`));
     if (!isObj(s)) return;
@@ -101,7 +122,9 @@ export function strictSchemaIssues(schema: Json): string[] {
     }
     if (isObj(s.properties)) for (const [k, v] of Object.entries(s.properties)) walk(v, `${at}.properties.${k}`);
     for (const k of ["definitions", "$defs"]) if (isObj(s[k])) for (const [dk, dv] of Object.entries(s[k] as Json)) walk(dv, `${at}.${k}.${dk}`);
+    if (at !== "schema" && isUntypedSchema(s) && !("not" in s)) issues.push(`${at}: schema must declare a type`);
     for (const k of ["items", "prefixItems", "anyOf", "allOf"]) if (k in s) walk(s[k], `${at}.${k}`);
+    if (isObj(s.additionalProperties)) walk(s.additionalProperties, `${at}.additionalProperties`);
   };
   walk(schema, "schema");
   return issues;
@@ -126,6 +149,13 @@ export function normalizeStrictOutput(schema: Json, value: unknown): unknown {
         const kind = Array.isArray(v) ? "array" : v === null ? "null" : typeof v === "object" ? "object" : typeof v;
         const branch = (s[k] as Json[]).map(resolve).find((b) => types(b).includes(kind) || (kind === "number" && types(b).includes("integer")));
         return branch ? norm(branch, v) : v;
+      }
+    }
+    if (isUntypedSchema(s) && typeof v === "string") {
+      try {
+        return JSON.parse(v) as unknown;
+      } catch {
+        return v;
       }
     }
     if (isRecordSchema(s) && typeof v === "string") {
